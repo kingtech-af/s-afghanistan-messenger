@@ -663,8 +663,14 @@ async function handle(req, res) {
     ];
     // Static TURN (e.g. ExpressTURN free): TURN_URLS comma-separated
     // (udp+tcp), or legacy single TURN_URL.
-    const turnUrls = (process.env.TURN_URLS || process.env.TURN_URL || '')
+    let turnUrls = (process.env.TURN_URLS || process.env.TURN_URL || '')
       .split(',').map((u) => u.trim()).filter(Boolean);
+    // A bare turn: URL defaults to UDP only in native WebRTC; mobile
+    // carriers often block UDP, so always offer the TCP variant too.
+    turnUrls = turnUrls.flatMap((u) =>
+      u.startsWith('turn:') && !u.includes('transport=')
+        ? [u, `${u}?transport=udp`, `${u}?transport=tcp`]
+        : [u]);
     if (turnUrls.length) {
       const turn = { urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls };
       if (process.env.TURN_USERNAME) turn.username = process.env.TURN_USERNAME;
@@ -1093,8 +1099,8 @@ server.on('upgrade', (req, socket) => {
         const delivered = pushTo(toEmail, event);
         if (!delivered) queueSignal(toEmail, event);
         const kind = msg.data && typeof msg.data === 'object' ? msg.data.kind : '';
-        if (kind === 'call-offer') {
-          conn.send({ type: 'signal-ack', toEmail, delivered, queued: !delivered });
+        if (kind === 'call-offer' || kind === 'call-answer') {
+          conn.send({ type: 'signal-ack', kind, toEmail, delivered, queued: !delivered });
         }
         return;
       }
