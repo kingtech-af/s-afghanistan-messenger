@@ -229,22 +229,84 @@ const socketsByEmail = new Map(); // email -> Set<WSConnection>
  * the call never rang. Entries expire after SIGNAL_QUEUE_TTL_MS. */
 const SIGNAL_QUEUE_TTL_MS = 60 * 1000;
 const SIGNAL_QUEUE_MAX = 100;
-const pendingSignals = new Map(); // email -> [{event, ts}]
-function queueSignal(email, event) {
+const pendingSignals = new Map(); // email -> [{id, event, ts, deliveredAt}]
+/* v2.6 store-and-forward: a signal is queued even when pushTo() reports
+ * success, because a half-dead recipient socket accepts writes into the
+ * void (King's v2.5 report: answer acked only after 38s, ICE FAILED).
+ * The entry is removed when the recipient acks receipt (WS
+ * 'signal-received' or POST /api/signals/ack), when it expires, or when
+ * the recipient polls it via GET /api/signals and acks. Clients dedupe
+ * by signal id, so redelivery is harmless. */
+const seenSignalIds = new Map(); // `${fromEmail}|${id}` -> ts (sender dedupe)
+function signalIdOf(data) {
+  return data && typeof data === 'object' && typeof data.id === 'string'
+    ? data.id.slice(0, 80) : '';
+}
+function pruneSignals(email) {
   const now = Date.now();
   const list = (pendingSignals.get(email) || [])
     .filter((e) => now - e.ts < SIGNAL_QUEUE_TTL_MS);
-  list.push({ event, ts: now });
+  if (list.length) pendingSignals.set(email, list);
+  else pendingSignals.delete(email);
+  return list;
+}
+function queueSignal(email, event, delivered) {
+  const now = Date.now();
+  const list = pruneSignals(email);
+  const id = signalIdOf(event.data);
+  const existing = id ? list.find((e) => e.id === id) : null;
+  if (existing) {
+    if (delivered && !existing.deliveredAt) existing.deliveredAt = now;
+    return;
+  }
+  list.push({ id, event, ts: now, deliveredAt: delivered ? now : 0 });
   pendingSignals.set(email, list.slice(-SIGNAL_QUEUE_MAX));
 }
 function flushSignals(email, conn) {
-  const list = pendingSignals.get(email);
-  if (!list) return;
-  pendingSignals.delete(email);
+  const list = pruneSignals(email);
   const now = Date.now();
   for (const e of list) {
-    if (now - e.ts < SIGNAL_QUEUE_TTL_MS) conn.send(e.event);
+    // Never-delivered entries go out immediately on (re)connect. Entries
+    // already pushed but never receipt-acked are only re-sent after 45s,
+    // so an old client that cannot ack/dedupe is not spammed with a
+    // duplicate offer mid-call; v2.6 clients ack at once and also poll.
+    if (!e.deliveredAt || now - e.deliveredAt > 45000) {
+      if (conn.send(e.event)) e.deliveredAt = now;
+    }
   }
+}
+function ackSignals(email, ids) {
+  if (!Array.isArray(ids) || !ids.length) return 0;
+  const drop = new Set(ids.map((x) => String(x).slice(0, 80)));
+  const list = pruneSignals(email);
+  const kept = list.filter((e) => !drop.has(e.id));
+  if (kept.length) pendingSignals.set(email, kept);
+  else pendingSignals.delete(email);
+  return list.length - kept.length;
+}
+/* Deliver one call signal: dedupe resent copies (same id from the same
+ * sender, e.g. WS + REST dual-send), push over WS if a socket exists,
+ * and always queue for store-and-forward. Acks are the caller's job and
+ * happen immediately on receipt, never after delivery. */
+function deliverSignal(fromEmail, toEmail, data) {
+  const id = signalIdOf(data);
+  if (id) {
+    const key = `${fromEmail}|${id}`;
+    const now = Date.now();
+    if (seenSignalIds.has(key) && now - seenSignalIds.get(key) < SIGNAL_QUEUE_TTL_MS) {
+      return { delivered: false, queued: true, duplicate: true, id };
+    }
+    seenSignalIds.set(key, now);
+    if (seenSignalIds.size > 5000) {
+      for (const [k, ts] of seenSignalIds) {
+        if (now - ts >= SIGNAL_QUEUE_TTL_MS) seenSignalIds.delete(k);
+      }
+    }
+  }
+  const event = { type: 'signal', fromEmail, data };
+  const delivered = pushTo(toEmail, event);
+  queueSignal(toEmail, event, delivered);
+  return { delivered, queued: true, duplicate: false, id };
 }
 function pushTo(email, obj) {
   const set = socketsByEmail.get(email);
@@ -667,10 +729,12 @@ async function handle(req, res) {
       .split(',').map((u) => u.trim()).filter(Boolean);
     // A bare turn: URL defaults to UDP only in native WebRTC; mobile
     // carriers often block UDP, so always offer the TCP variant too.
-    turnUrls = turnUrls.flatMap((u) =>
+    // Bare turn: expands to explicit udp+tcp (the bare form is just an
+    // implicit-UDP duplicate); dedupe so udp/tcp never repeat.
+    turnUrls = [...new Set(turnUrls.flatMap((u) =>
       u.startsWith('turn:') && !u.includes('transport=')
-        ? [u, `${u}?transport=udp`, `${u}?transport=tcp`]
-        : [u]);
+        ? [`${u}?transport=udp`, `${u}?transport=tcp`]
+        : [u]))];
     if (turnUrls.length) {
       const turn = { urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls };
       if (process.env.TURN_USERNAME) turn.username = process.env.TURN_USERNAME;
@@ -681,6 +745,38 @@ async function handle(req, res) {
     const dynamic = await dynamicIceServers();
     for (const entry of dynamic) iceServers.push(entry);
     return sendJson(res, 200, { iceServers });
+  }
+
+  /* ----- call signalling over REST (v2.6) -----
+   * Text/photo REST worked on King's phone while WS signalling vanished
+   * into a half-dead socket, so the app dual-sends offer/answer/ICE via
+   * WS + POST /api/signal (server dedupes by signal id) and polls
+   * GET /api/signals during a call as a receive fallback. */
+  if (route === 'POST /api/signal') {
+    const body = await readBody(req);
+    const toEmail = normEmail(body.toEmail);
+    if (!toEmail || body.data === undefined) {
+      return fail(res, 400, 'toEmail and data are required');
+    }
+    if (toEmail === me.email) return fail(res, 400, 'Invalid recipient');
+    if (!findUser(toEmail)) return fail(res, 404, 'User not found');
+    if (isBlocked(me.email, toEmail)) return fail(res, 403, 'Blocked');
+    const r = deliverSignal(me.email, toEmail, body.data);
+    return sendJson(res, 200, {
+      ok: true, delivered: r.delivered, queued: r.queued,
+      duplicate: r.duplicate, id: r.id,
+    });
+  }
+
+  if (route === 'GET /api/signals') {
+    const list = pruneSignals(me.email);
+    return sendJson(res, 200, { signals: list.map((e) => e.event) });
+  }
+
+  if (route === 'POST /api/signals/ack') {
+    const body = await readBody(req);
+    const removed = ackSignals(me.email, body.ids);
+    return sendJson(res, 200, { ok: true, removed });
   }
 
   /* ----- groups ----- */
@@ -1089,18 +1185,27 @@ server.on('upgrade', (req, socket) => {
         }
         return;
       }
+      if (msg.type === 'signal-received') {
+        // Recipient confirms receipt: drop the store-and-forward copy.
+        ackSignals(user.email, Array.isArray(msg.ids) ? msg.ids : [msg.id]);
+        return;
+      }
       if (msg.type === 'signal') {
         const toEmail = normEmail(msg.toEmail);
         if (!toEmail || msg.data === undefined) return conn.send({ type: 'error', error: 'toEmail and data are required' });
         if (toEmail === user.email) return conn.send({ type: 'error', error: 'Invalid recipient' });
         if (!findUser(toEmail)) return conn.send({ type: 'error', error: 'User not found' });
         if (isBlocked(user.email, toEmail)) return conn.send({ type: 'error', error: 'Blocked' });
-        const event = { type: 'signal', fromEmail: user.email, data: msg.data };
-        const delivered = pushTo(toEmail, event);
-        if (!delivered) queueSignal(toEmail, event);
+        const r = deliverSignal(user.email, toEmail, msg.data);
         const kind = msg.data && typeof msg.data === 'object' ? msg.data.kind : '';
         if (kind === 'call-offer' || kind === 'call-answer') {
-          conn.send({ type: 'signal-ack', kind, toEmail, delivered, queued: !delivered });
+          // Ack immediately on receipt (not after delivery): delivered =
+          // pushed to a live socket now, queued = stored for the
+          // recipient's reconnect/poll. Both can be true.
+          conn.send({
+            type: 'signal-ack', kind, toEmail, id: r.id,
+            delivered: r.delivered, queued: r.queued, duplicate: r.duplicate,
+          });
         }
         return;
       }
@@ -1112,10 +1217,18 @@ server.on('upgrade', (req, socket) => {
   });
 });
 
-// Keep idle sockets alive through free-host proxies; reap dead ones.
+// Keep idle sockets alive through free-host proxies; reap half-dead ones
+// (no frame/pong for 75s) so presence and pushTo() stop reporting a
+// vanished phone as online/delivered.
 const heartbeat = setInterval(() => {
-  for (const set of socketsByEmail.values()) for (const conn of set) conn.ping();
-}, 30000);
+  const now = Date.now();
+  for (const set of socketsByEmail.values()) {
+    for (const conn of [...set]) {
+      if (now - (conn.lastRx || 0) > 75000) conn.close(1001);
+      else conn.ping();
+    }
+  }
+}, 15000);
 heartbeat.unref();
 
 /* ---------------- boot + graceful shutdown ---------------- */

@@ -36,6 +36,8 @@ class WSConnection {
     this.fragments = [];
     this.fragmentBytes = 0;
     this.closed = false;
+    this.lastRx = Date.now(); // any inbound frame/pong (heartbeat reaping)
+    this.lastPong = this.lastRx;
     this.onMessage = null; // (string) => void
     this.onClose = null;
     socket.on('data', (chunk) => this._onData(chunk));
@@ -77,6 +79,7 @@ class WSConnection {
   _fail(code) { this.close(code); this.socket.destroy(); }
 
   _onData(chunk) {
+    this.lastRx = Date.now();
     this.buffer = Buffer.concat([this.buffer, chunk]);
     for (;;) {
       const frame = this._parseFrame();
