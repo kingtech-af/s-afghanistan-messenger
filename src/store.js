@@ -176,12 +176,35 @@ class Store {
     }
     const result = await this._remoteCommand(['GET', this.remoteKey]);
     if (result === null || result === undefined) {
+      // Main key empty: restore the boot backup before seeding anything.
+      // (An empty seed once wiped real accounts when persistence was first
+      // connected after the ephemeral local disk had already been lost.)
+      const backup = await this._remoteCommand(['GET', `${this.remoteKey}:backup`])
+        .catch(() => null);
+      if (backup !== null && backup !== undefined) {
+        const parsedBackup = typeof backup === 'string'
+          ? JSON.parse(this._decryptSnapshot(backup)) : backup;
+        this.data = normalizeData(parsedBackup);
+        if (this.data.users.length > 0) {
+          console.error('[store] main DB key empty; restored boot backup ' +
+            `(${this.data.users.length} users)`);
+          await this.save(); // rewrite main key from the backup
+          return 'remote-backup-restored';
+        }
+      }
       this.load(); // seed from local file if present (usually empty on Render)
       await this.save();
       return 'remote-seeded';
     }
     const parsed = typeof result === 'string' ? JSON.parse(this._decryptSnapshot(result)) : result;
     this.data = normalizeData(parsed);
+    if (this.data.users.length > 0) {
+      // Refresh the boot backup (best-effort) so a later empty/corrupt main
+      // key can never silently wipe accounts and sessions again.
+      const snapshot = this._encryptSnapshot(JSON.stringify(this.data));
+      this._remoteCommand(['SET', `${this.remoteKey}:backup`, snapshot])
+        .catch((err) => console.error(`[store] backup write failed: ${err.message}`));
+    }
     return 'remote';
   }
 

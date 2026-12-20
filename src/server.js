@@ -570,7 +570,15 @@ async function handle(req, res) {
   // --- everything below requires auth ---
   const me = authUser(req);
   const needsAuth = url.pathname.startsWith('/api/');
-  if (needsAuth && !me) return fail(res, 401, 'Unauthorized');
+  if (needsAuth && !me) {
+    // Machine-readable so the app can clear the stale session and send the
+    // user back to login instead of showing a raw "Unauthorized" in chat.
+    return sendJson(res, 401, {
+      error: 'Unauthorized',
+      errorCode: 'SESSION_EXPIRED',
+      messageFa: 'نشست شما تمام شده است؛ دوباره وارد شوید.',
+    });
+  }
   if (me && !isVerified(me)) {
     return sendJson(res, 403, {
       error: 'Email not verified', errorCode: 'EMAIL_NOT_VERIFIED',
