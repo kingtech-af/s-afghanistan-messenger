@@ -1,6 +1,6 @@
 'use strict';
 /**
- * S / پیام‌رسان افغانستان — backend server.
+ * S+ — backend server.
  * Zero npm dependencies: node:http + node:crypto (scrypt) + hand-rolled
  * WebSocket (src/ws.js) + JSON store with atomic writes (src/store.js),
  * optionally mirrored to Upstash Redis REST for ephemeral-disk hosts.
@@ -8,13 +8,17 @@
  * Config (env): PORT (default 3000), DATA_FILE (default ./data/db.json),
  * TOKEN_TTL_DAYS (default 30). Optional: HOST, AUTH_RATE_LIMIT (per 15 min/IP),
  * UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (+ UPSTASH_REDIS_KEY),
- * TURN_URL / TURN_USERNAME / TURN_CREDENTIAL (served by GET /api/ice).
+ * TURN_URL / TURN_USERNAME / TURN_CREDENTIAL (served by GET /api/ice),
+ * email verification: RESEND_API_KEY + EMAIL_FROM, or SMTP_HOST/PORT/USER/
+ * PASS + EMAIL_FROM (see src/email.js; without a provider, verification is
+ * disabled and signup works exactly as before).
  */
 const http = require('node:http');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const { Store } = require('./store');
 const { handleUpgrade } = require('./ws');
+const { emailConfig, sendVerificationEmail } = require('./email');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -32,6 +36,19 @@ const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const VOICE_MIMES = new Set(['audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/aac']);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+/* Email verification at signup (active only when an email provider is
+ * configured — see src/email.js). Codes: 6 digits, hashed at rest,
+ * 10-minute expiry, max 5 attempts, 60-second resend cooldown. */
+const EMAIL_CFG = emailConfig();
+const EMAIL_CODE_TTL_MS = Math.max(0.001, parseFloat(process.env.EMAIL_CODE_TTL_MIN || '10') || 10) * 60 * 1000;
+const EMAIL_CODE_MAX_ATTEMPTS = 5;
+const EMAIL_RESEND_COOLDOWN_MS =
+  Math.max(0, parseFloat(process.env.EMAIL_RESEND_COOLDOWN_SEC || '60') || 0) * 1000;
+if (EMAIL_CFG.enabled) {
+  console.log(`[email] verification enabled via ${EMAIL_CFG.provider}`);
+} else if (EMAIL_CFG.provider) {
+  console.log('[email] verification force-disabled (EMAIL_VERIFICATION=off)');
+}
 
 const store = new Store(DATA_FILE);
 let storeLoaded = false;
@@ -50,13 +67,39 @@ function publicUser(u) {
     email: u.email,
     province: u.province,
     displayName: u.displayName || emailPrefix(u.email),
+    emailVerified: u.emailVerified !== false,
     online: Boolean(u.online),
     lastSeen: typeof u.lastSeen === 'number' ? u.lastSeen : null,
   };
 }
 const findUser = (email) => store.data.users.find((u) => u.email === email);
 const findGroup = (id) => store.data.groups.find((g) => g.id === id);
+const safeDecode = (v) => { try { return decodeURIComponent(v); } catch { return v; } };
 const tokenHash = (t) => crypto.createHash('sha256').update(t).digest('hex');
+
+/* ---- email verification helpers ---- */
+const codeHash = (user, code) =>
+  crypto.createHash('sha256').update(`${user.id}:${code}`).digest('hex');
+function newVerificationCode(user) {
+  const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  user.verification = {
+    codeHash: codeHash(user, code),
+    expiresAt: Date.now() + EMAIL_CODE_TTL_MS,
+    attempts: 0,
+    lastSentAt: Date.now(),
+  };
+  return code;
+}
+async function sendCode(user, code) {
+  try {
+    await sendVerificationEmail(user.email, code, Math.round(EMAIL_CODE_TTL_MS / 60000), { config: EMAIL_CFG });
+    return true;
+  } catch (err) {
+    console.error(`[email] verification send failed for ${user.email}: ${err.message}`);
+    return false;
+  }
+}
+const isVerified = (u) => !EMAIL_CFG.enabled || u.emailVerified !== false;
 
 function publicGroup(g) {
   return {
@@ -92,9 +135,19 @@ function verifyPassword(password, stored) {
   });
 }
 
+const MAX_SESSIONS_PER_USER = 5;
 async function issueToken(user) {
   const token = crypto.randomBytes(32).toString('base64url');
-  store.data.sessions.push({ tokenHash: tokenHash(token), userId: user.id, expiresAt: Date.now() + TOKEN_TTL_MS });
+  const now = Date.now();
+  // Prune expired sessions and cap concurrent sessions per user, so a
+  // leaked/old token cannot live forever alongside unlimited new ones.
+  store.data.sessions = store.data.sessions.filter((x) => x.expiresAt > now);
+  const mine = store.data.sessions.filter((x) => x.userId === user.id);
+  if (mine.length >= MAX_SESSIONS_PER_USER) {
+    const drop = new Set(mine.slice(0, mine.length - MAX_SESSIONS_PER_USER + 1));
+    store.data.sessions = store.data.sessions.filter((x) => !drop.has(x));
+  }
+  store.data.sessions.push({ tokenHash: tokenHash(token), userId: user.id, expiresAt: now + TOKEN_TTL_MS });
   await store.save();
   return token;
 }
@@ -135,20 +188,64 @@ function touchLastSeen(user) {
   schedulePersist();
 }
 
-/* ---------------- rate limiting (auth endpoints, per IP) ---------------- */
-const authHits = new Map(); // ip -> [timestamps]
-function rateLimited(ip) {
+/* ---------------- rate limiting ---------------- */
+const rateHits = new Map(); // key -> [timestamps]
+function rateLimited(key, limit, windowMs) {
   const now = Date.now();
-  const windowMs = 15 * 60 * 1000;
-  const hits = (authHits.get(ip) || []).filter((t) => now - t < windowMs);
+  const hits = (rateHits.get(key) || []).filter((t) => now - t < windowMs);
   hits.push(now);
-  authHits.set(ip, hits);
-  if (authHits.size > 10000) authHits.clear(); // crude memory guard
-  return hits.length > AUTH_RATE_LIMIT;
+  rateHits.set(key, hits);
+  if (rateHits.size > 10000) rateHits.clear(); // crude memory guard
+  return hits.length > limit;
+}
+/* Behind Render's proxy every socket looks like the proxy; the real client
+ * IP is the first X-Forwarded-For entry. Only trust it when it parses as an
+ * IP; direct deployments without a proxy simply get the socket address. */
+function clientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  if (/^[0-9a-fA-F.:]{3,45}$/.test(xff)) return xff;
+  return req.socket.remoteAddress || 'unknown';
+}
+/* Failed-login lockout per account: 10 failures / 15 min -> 429, even from
+ * rotating IPs. Successful login clears the counter. */
+const loginFailures = new Map(); // email -> [timestamps]
+function loginLocked(email) {
+  const now = Date.now();
+  const hits = (loginFailures.get(email) || []).filter((t) => now - t < 15 * 60 * 1000);
+  loginFailures.set(email, hits);
+  return hits.length >= 10;
+}
+function recordLoginFailure(email) {
+  const hits = loginFailures.get(email) || [];
+  hits.push(Date.now());
+  loginFailures.set(email, hits);
+  if (loginFailures.size > 10000) loginFailures.clear();
 }
 
 /* ---------------- WebSocket registry + presence ---------------- */
 const socketsByEmail = new Map(); // email -> Set<WSConnection>
+/* Call signalling queued briefly for a callee whose socket is reconnecting
+ * (app just opened, network blip). Without this the offer was dropped and
+ * the call never rang. Entries expire after SIGNAL_QUEUE_TTL_MS. */
+const SIGNAL_QUEUE_TTL_MS = 60 * 1000;
+const SIGNAL_QUEUE_MAX = 100;
+const pendingSignals = new Map(); // email -> [{event, ts}]
+function queueSignal(email, event) {
+  const now = Date.now();
+  const list = (pendingSignals.get(email) || [])
+    .filter((e) => now - e.ts < SIGNAL_QUEUE_TTL_MS);
+  list.push({ event, ts: now });
+  pendingSignals.set(email, list.slice(-SIGNAL_QUEUE_MAX));
+}
+function flushSignals(email, conn) {
+  const list = pendingSignals.get(email);
+  if (!list) return;
+  pendingSignals.delete(email);
+  const now = Date.now();
+  for (const e of list) {
+    if (now - e.ts < SIGNAL_QUEUE_TTL_MS) conn.send(e.event);
+  }
+}
 function pushTo(email, obj) {
   const set = socketsByEmail.get(email);
   if (!set || set.size === 0) return false;
@@ -161,20 +258,80 @@ function pushToMany(emails, obj, exceptEmail) {
     if (email !== exceptEmail) pushTo(email, obj);
   }
 }
-/* Presence is broadcast to ALL connected users (small-scale simplification).
- * Privacy tradeoff: every connected user learns when anyone comes/goes
- * online. Documented in README; restrict to contacts/groups if scale or
- * privacy needs grow. */
-function broadcast(obj) {
-  for (const email of socketsByEmail.keys()) pushTo(email, obj);
+/* Presence goes only to people the user actually talks to: DM partners and
+ * group co-members (never across a block). Strangers learn nothing. */
+function relatedEmails(email) {
+  const out = new Set();
+  for (const m of store.data.messages) {
+    if (m.groupId) continue;
+    if (m.fromEmail === email && m.toEmail) out.add(m.toEmail);
+    if (m.toEmail === email) out.add(m.fromEmail);
+  }
+  for (const g of store.data.groups) {
+    if (g.members.includes(email)) for (const e of g.members) out.add(e);
+  }
+  out.delete(email);
+  for (const e of [...out]) if (isBlocked(email, e)) out.delete(e);
+  return out;
 }
 function broadcastPresence(user) {
-  broadcast({
+  const event = {
     type: 'presence',
     email: user.email,
     online: Boolean(user.online),
     lastSeen: typeof user.lastSeen === 'number' ? user.lastSeen : null,
-  });
+  };
+  for (const email of relatedEmails(user.email)) pushTo(email, event);
+  pushTo(user.email, event); // own other devices
+}
+
+/* Dynamic TURN credential providers (free tiers, configured by env only):
+ * - Metered Open Relay: METERED_APP_NAME + METERED_API_KEY
+ *   GET https://<app>.metered.live/api/v1/turn/credentials?apiKey=<key>
+ * - Cloudflare Realtime TURN: CLOUDFLARE_TURN_KEY_ID + CLOUDFLARE_TURN_API_TOKEN
+ *   POST https://rtc.live.cloudflare.com/v1/turn/keys/<id>/credentials/generate-ice-servers
+ * Results cached; failures degrade to STUN-only instead of breaking calls. */
+let iceCache = { at: 0, servers: [] };
+async function dynamicIceServers() {
+  const metered = process.env.METERED_APP_NAME && process.env.METERED_API_KEY;
+  const cloudflare = process.env.CLOUDFLARE_TURN_KEY_ID &&
+    process.env.CLOUDFLARE_TURN_API_TOKEN;
+  if (!metered && !cloudflare) return [];
+  if (Date.now() - iceCache.at < 10 * 60 * 1000) return iceCache.servers;
+  const out = [];
+  try {
+    if (metered) {
+      const url = `https://${process.env.METERED_APP_NAME}.metered.live` +
+        `/api/v1/turn/credentials?apiKey=${encodeURIComponent(process.env.METERED_API_KEY)}`;
+      const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      if (r.ok) {
+        const arr = await r.json();
+        if (Array.isArray(arr)) for (const e of arr) if (e && e.urls) out.push(e);
+      }
+    }
+    if (cloudflare) {
+      const url = 'https://rtc.live.cloudflare.com/v1/turn/keys/' +
+        `${process.env.CLOUDFLARE_TURN_KEY_ID}/credentials/generate-ice-servers`;
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.CLOUDFLARE_TURN_API_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ttl: 86400 }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (r.ok) {
+        const j = await r.json();
+        const arr = Array.isArray(j.iceServers) ? j.iceServers : [j.iceServers];
+        for (const e of arr) if (e && e.urls) out.push(e);
+      }
+    }
+  } catch (err) {
+    console.error('[ice] dynamic TURN fetch failed:', err.message);
+  }
+  if (out.length) iceCache = { at: Date.now(), servers: out };
+  return out.length ? out : iceCache.servers;
 }
 
 /* ---------------- HTTP plumbing ---------------- */
@@ -184,10 +341,13 @@ function sendJson(res, status, obj) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
-    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    // No CORS headers: the only client is the Android app (not a browser),
+    // so web pages get no cross-origin read access to this API.
     'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'",
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
     'Cache-Control': 'no-store',
   });
   res.end(body);
@@ -209,7 +369,13 @@ function readBody(req) {
     });
     req.on('end', () => {
       if (chunks.length === 0) return resolve({});
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(Object.assign(new Error('JSON body must be an object'), { status: 400 }));
+        }
+        resolve(parsed);
+      }
       catch { reject(Object.assign(new Error('Invalid JSON body'), { status: 400 })); }
     });
     req.on('error', reject);
@@ -242,12 +408,26 @@ function parseMedia(kind, body) {
   if (!BASE64_RE.test(mediaBase64) || mediaBase64.length % 4 === 1) {
     return { error: 'mediaBase64 is not valid base64', status: 400 };
   }
-  const decoded = Buffer.from(mediaBase64, 'base64').length;
+  const buf = Buffer.from(mediaBase64, 'base64');
+  const decoded = buf.length;
   const limit = kind === 'image' ? IMAGE_LIMIT : VOICE_LIMIT;
   if (decoded > limit) {
     return { error: `${kind} too large (max ${Math.floor(limit / 1024)}KB decoded)`, status: 413 };
   }
   if (decoded === 0) return { error: 'mediaBase64 is empty', status: 400 };
+  // Verify the actual file signature matches the declared mime, so a
+  // renamed executable/script cannot ride in as an "image" or "voice".
+  const sig = (bytes, offset = 0) => bytes.every((b, i) => buf[offset + i] === b);
+  const magicOk =
+    mediaMime === 'image/jpeg' ? sig([0xff, 0xd8, 0xff])
+    : mediaMime === 'image/png' ? sig([0x89, 0x50, 0x4e, 0x47])
+    : mediaMime === 'image/webp' ? sig([0x52, 0x49, 0x46, 0x46]) && sig([0x57, 0x45, 0x42, 0x50], 8)
+    : mediaMime === 'audio/ogg' ? sig([0x4f, 0x67, 0x67, 0x53]) // OggS
+    : mediaMime === 'audio/mpeg' ? sig([0x49, 0x44, 0x33]) || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
+    : mediaMime === 'audio/aac' ? buf[0] === 0xff && (buf[1] & 0xf6) === 0xf0
+    : mediaMime === 'audio/mp4' ? sig([0x66, 0x74, 0x79, 0x70], 4) // ftyp
+    : false;
+  if (!magicOk) return { error: 'Media content does not match mediaMime', status: 400 };
   return { mediaBase64, mediaMime };
 }
 
@@ -260,15 +440,70 @@ async function handle(req, res) {
 
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
   if (route === 'GET /health') return sendJson(res, 200, { ok: true });
-  if (route === 'GET /') return sendJson(res, 200, { ok: true, service: 'S / پیام‌رسان افغانستان' });
+  if (route === 'GET /') return sendJson(res, 200, { ok: true, service: 'S+' });
 
   // --- auth endpoints (rate limited) ---
-  if (route === 'POST /api/register' || route === 'POST /api/login') {
-    const ip = req.socket.remoteAddress || 'unknown';
-    if (rateLimited(ip)) return fail(res, 429, 'Too many attempts, try again later');
+  if (route === 'POST /api/register' || route === 'POST /api/login' ||
+      route === 'POST /api/verify-email' || route === 'POST /api/resend-code') {
+    const ip = clientIp(req);
+    if (rateLimited(`auth:${ip}`, AUTH_RATE_LIMIT, 15 * 60 * 1000)) {
+      return fail(res, 429, 'Too many attempts, try again later');
+    }
     const body = await readBody(req);
     const email = normEmail(body.email);
     const password = typeof body.password === 'string' ? body.password : '';
+
+    if (route === 'POST /api/verify-email') {
+      const code = String(body.code ?? '').replace(/\D/g, '');
+      const user = findUser(email);
+      const invalid = () => sendJson(res, 400, {
+        error: 'Invalid or expired code',
+        errorCode: 'INVALID_CODE',
+        messageFa: 'کد تأیید نادرست یا منقضی شده است. کد جدید درخواست کنید.',
+        needsVerification: true, email,
+      });
+      if (!EMAIL_CFG.enabled || !user || user.emailVerified !== false ||
+          !user.verification || code.length !== 6) return invalid();
+      if (user.verification.expiresAt < Date.now() ||
+          user.verification.attempts >= EMAIL_CODE_MAX_ATTEMPTS) {
+        user.verification = null;
+        await store.save();
+        return invalid();
+      }
+      const expected = Buffer.from(user.verification.codeHash, 'hex');
+      const actual = Buffer.from(codeHash(user, code), 'hex');
+      if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+        user.verification.attempts += 1;
+        if (user.verification.attempts >= EMAIL_CODE_MAX_ATTEMPTS) user.verification = null;
+        await store.save();
+        return invalid();
+      }
+      user.emailVerified = true;
+      user.verification = null;
+      user.lastSeen = Date.now();
+      const token = await issueToken(user); // also persists the verified flag
+      return sendJson(res, 200, { token, user: publicUser(user) });
+    }
+
+    if (route === 'POST /api/resend-code') {
+      // Always the same generic response: no account enumeration, and the
+      // cooldown silently suppresses extra sends.
+      const generic = () => sendJson(res, 200, {
+        ok: true,
+        message: 'If this email has an unverified account, a new code has been sent.',
+        messageFa: 'اگر برای این ایمیل حسابی تأییدنشده وجود داشته باشد، کد جدید فرستاده شد.',
+      });
+      if (!EMAIL_CFG.enabled) return generic();
+      if (rateLimited(`resend:${email}`, 5, 15 * 60 * 1000)) return generic();
+      const user = findUser(email);
+      if (!user || user.emailVerified !== false) return generic();
+      const last = user.verification ? user.verification.lastSentAt : 0;
+      if (Date.now() - last < EMAIL_RESEND_COOLDOWN_MS) return generic();
+      const code = newVerificationCode(user);
+      await store.save();
+      await sendCode(user, code);
+      return generic();
+    }
 
     if (route === 'POST /api/register') {
       const province = typeof body.province === 'string' ? body.province.trim() : '';
@@ -282,23 +517,51 @@ async function handle(req, res) {
       if (password.length < 8 || password.length > 128) return fail(res, 400, 'Password must be at least 8 characters');
       if (!province || province.length > 64) return fail(res, 400, 'Province is required');
       if (findUser(email)) return fail(res, 409, 'Email already registered');
+      const passwordHash = await hashPassword(password);
+      // Re-check after the await: two concurrent registrations with the
+      // same email must not both create accounts.
+      if (findUser(email)) return fail(res, 409, 'Email already registered');
       const user = {
         id: crypto.randomUUID(), email, province, displayName,
         online: false, lastSeen: Date.now(),
-        passwordHash: await hashPassword(password), createdAt: Date.now(),
+        passwordHash, createdAt: Date.now(),
+        emailVerified: !EMAIL_CFG.enabled, verification: null,
       };
       store.data.users.push(user);
+      if (EMAIL_CFG.enabled) {
+        const code = newVerificationCode(user);
+        await store.save();
+        const emailSent = await sendCode(user, code);
+        return sendJson(res, 201, {
+          needsVerification: true, email, emailSent,
+          messageFa: 'کد تأیید به ایمیل شما فرستاده شد. آن را وارد کنید تا حساب فعال شود.',
+        });
+      }
       const token = await issueToken(user);
       return sendJson(res, 201, { token, user: publicUser(user) });
     }
 
     // login
+    if (password.length > 128) return fail(res, 401, 'Invalid email or password');
+    if (loginLocked(email)) return fail(res, 429, 'Too many failed attempts, try again later');
     const user = findUser(email);
     // Verify against a dummy hash when user is absent to avoid timing leaks.
     const ok = user
       ? await verifyPassword(password, user.passwordHash)
       : await verifyPassword(password, `${'00'.repeat(16)}:${'00'.repeat(64)}`);
-    if (!user || !ok) return fail(res, 401, 'Invalid email or password');
+    if (!user || !ok) {
+      recordLoginFailure(email);
+      return fail(res, 401, 'Invalid email or password');
+    }
+    loginFailures.delete(email);
+    if (!isVerified(user)) {
+      return sendJson(res, 403, {
+        error: 'Email not verified',
+        errorCode: 'EMAIL_NOT_VERIFIED',
+        messageFa: 'ایمیل شما هنوز تأیید نشده است. کد تأیید را وارد کنید یا کد جدید درخواست کنید.',
+        needsVerification: true, email,
+      });
+    }
     user.lastSeen = Date.now(); // persisted by issueToken's save
     const token = await issueToken(user);
     return sendJson(res, 200, { token, user: publicUser(user) });
@@ -308,9 +571,28 @@ async function handle(req, res) {
   const me = authUser(req);
   const needsAuth = url.pathname.startsWith('/api/');
   if (needsAuth && !me) return fail(res, 401, 'Unauthorized');
+  if (me && !isVerified(me)) {
+    return sendJson(res, 403, {
+      error: 'Email not verified', errorCode: 'EMAIL_NOT_VERIFIED',
+      messageFa: 'ایمیل شما هنوز تأیید نشده است.',
+      needsVerification: true, email: me.email,
+    });
+  }
   if (me) touchLastSeen(me); // presence: any authed request counts as seen
 
   if (route === 'GET /api/me') return sendJson(res, 200, { user: publicUser(me) });
+
+  if (route === 'POST /api/logout') {
+    // Revoke exactly the presented token (other devices stay signed in).
+    const header = req.headers.authorization || '';
+    const m = /^Bearer\s+(.+)$/i.exec(header);
+    if (m) {
+      const h = tokenHash(m[1].trim());
+      store.data.sessions = store.data.sessions.filter((x) => x.tokenHash !== h);
+      await store.save();
+    }
+    return sendJson(res, 200, { ok: true });
+  }
 
   if (route === 'POST /api/profile') {
     const body = await readBody(req);
@@ -333,12 +615,16 @@ async function handle(req, res) {
   }
 
   if (route === 'GET /api/users/search') {
+    if (rateLimited(`search:${me.email}`, 60, 60 * 1000)) {
+      return fail(res, 429, 'Too many searches, slow down');
+    }
     const q = url.searchParams.get('q');
     if (q !== null) {
       const needle = q.trim().toLowerCase();
-      if (!needle) return sendJson(res, 200, { users: [] });
+      // Minimum length stops one-letter directory harvesting of all users.
+      if (needle.length < 3) return sendJson(res, 200, { users: [] });
       const users = store.data.users
-        .filter((u) => u.email !== me.email && !isBlocked(me.email, u.email))
+        .filter((u) => u.email !== me.email && isVerified(u) && !isBlocked(me.email, u.email))
         .filter((u) =>
           u.email.toLowerCase().includes(needle) ||
           (u.displayName || '').toLowerCase().includes(needle))
@@ -350,14 +636,14 @@ async function handle(req, res) {
           return rank(a) - rank(b) || a.email.localeCompare(b.email);
         })
         .slice(0, SEARCH_MAX)
-        .map(publicUser);
+        .map((u) => { const p = publicUser(u); delete p.lastSeen; return p; });
       return sendJson(res, 200, { users });
     }
     // Backward compat: exact-email lookup returning {user}.
     const email = normEmail(url.searchParams.get('email') || '');
     if (!email) return fail(res, 400, 'q or email query parameter is required');
     const user = findUser(email);
-    if (!user) return fail(res, 404, 'User not found');
+    if (!user || !isVerified(user)) return fail(res, 404, 'User not found');
     return sendJson(res, 200, { user: publicUser(user) });
   }
 
@@ -365,13 +651,21 @@ async function handle(req, res) {
     const iceServers = [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
     ];
-    if (process.env.TURN_URL) {
-      const turn = { urls: process.env.TURN_URL };
+    // Static TURN (e.g. ExpressTURN free): TURN_URLS comma-separated
+    // (udp+tcp), or legacy single TURN_URL.
+    const turnUrls = (process.env.TURN_URLS || process.env.TURN_URL || '')
+      .split(',').map((u) => u.trim()).filter(Boolean);
+    if (turnUrls.length) {
+      const turn = { urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls };
       if (process.env.TURN_USERNAME) turn.username = process.env.TURN_USERNAME;
       if (process.env.TURN_CREDENTIAL) turn.credential = process.env.TURN_CREDENTIAL;
       iceServers.push(turn);
     }
+    // Dynamic free TURN providers (credentials fetched server-side, cached).
+    const dynamic = await dynamicIceServers();
+    for (const entry of dynamic) iceServers.push(entry);
     return sendJson(res, 200, { iceServers });
   }
 
@@ -399,9 +693,11 @@ async function handle(req, res) {
         }
       }
     }
+    const now = Date.now();
     const group = {
       id: crypto.randomUUID(), name, adminEmail: me.email,
-      members: all, createdAt: Date.now(),
+      members: all, createdAt: now,
+      memberSince: Object.fromEntries(all.map((e) => [e, now])),
     };
     store.data.groups.push(group);
     await store.save();
@@ -419,7 +715,7 @@ async function handle(req, res) {
 
   const groupMembersMatch = /^\/api\/groups\/([^/]+)\/members$/.exec(url.pathname);
   if (req.method === 'POST' && groupMembersMatch) {
-    const group = findGroup(decodeURIComponent(groupMembersMatch[1]));
+    const group = findGroup(safeDecode(groupMembersMatch[1]));
     if (!group) return fail(res, 404, 'Group not found');
     if (group.adminEmail !== me.email) return fail(res, 403, 'Only the group admin can add members');
     const body = await readBody(req);
@@ -436,6 +732,8 @@ async function handle(req, res) {
       return fail(res, 403, 'A blocked user cannot be added to this group');
     }
     group.members.push(email);
+    group.memberSince = group.memberSince || {};
+    group.memberSince[email] = Date.now(); // no access to earlier history
     await store.save();
     pushToMany(group.members, { type: 'group-updated', group: publicGroup(group) }, me.email);
     return sendJson(res, 200, { group: publicGroup(group) });
@@ -443,7 +741,7 @@ async function handle(req, res) {
 
   const groupLeaveMatch = /^\/api\/groups\/([^/]+)\/leave$/.exec(url.pathname);
   if (req.method === 'POST' && groupLeaveMatch) {
-    const group = findGroup(decodeURIComponent(groupLeaveMatch[1]));
+    const group = findGroup(safeDecode(groupLeaveMatch[1]));
     if (!group) return fail(res, 404, 'Group not found');
     if (!group.members.includes(me.email)) return fail(res, 403, 'You are not a member of this group');
     group.members = group.members.filter((e) => e !== me.email);
@@ -462,6 +760,9 @@ async function handle(req, res) {
   /* ----- messages ----- */
 
   if (route === 'POST /api/messages') {
+    if (rateLimited(`send:${me.email}`, 120, 60 * 1000)) {
+      return fail(res, 429, 'Too many messages, slow down');
+    }
     const body = await readBody(req);
     const toEmail = normEmail(body.toEmail);
     const groupId = cleanStr(body.groupId) || null;
@@ -497,6 +798,7 @@ async function handle(req, res) {
       // Note: blocks do not hide group messages from existing members
       // (blocking stops DMs/signaling/search/group-adds). See README.
     } else {
+      if (toEmail === me.email) return fail(res, 400, 'You cannot message yourself');
       if (!findUser(toEmail)) return fail(res, 404, 'User not found');
       if (isBlocked(me.email, toEmail)) return fail(res, 403, 'Messaging is blocked between these users');
     }
@@ -533,7 +835,8 @@ async function handle(req, res) {
       const group = findGroup(groupId);
       if (!group) return fail(res, 404, 'Group not found');
       if (!group.members.includes(me.email)) return fail(res, 403, 'You are not a member of this group');
-      messages = store.data.messages.filter((m) => m.groupId === groupId);
+      const since = (group.memberSince && group.memberSince[me.email]) || 0;
+      messages = store.data.messages.filter((m) => m.groupId === groupId && m.ts >= since);
     } else {
       messages = store.data.messages.filter(
         (m) =>
@@ -582,7 +885,7 @@ async function handle(req, res) {
 
   const deleteMessageMatch = /^\/api\/messages\/([^/]+)$/.exec(url.pathname);
   if (req.method === 'DELETE' && deleteMessageMatch) {
-    const message = store.data.messages.find((m) => m.id === decodeURIComponent(deleteMessageMatch[1]));
+    const message = store.data.messages.find((m) => m.id === safeDecode(deleteMessageMatch[1]));
     if (!message) return fail(res, 404, 'Message not found');
     if (message.fromEmail !== me.email) return fail(res, 403, 'Only the sender can delete this message');
     if (!message.deleted) {
@@ -672,7 +975,7 @@ async function handle(req, res) {
     }
     const set = socketsByEmail.get(myEmail);
     if (set) for (const conn of [...set]) conn.close(1000);
-    broadcast({ type: 'presence', email: myEmail, online: false, lastSeen: Date.now() });
+    broadcastPresence({ email: myEmail, online: false, lastSeen: Date.now() });
     return sendJson(res, 200, { ok: true });
   }
 
@@ -700,7 +1003,7 @@ server.on('upgrade', (req, socket) => {
       return;
     }
     const user = userForToken(url.searchParams.get('token') || '');
-    if (!user) {
+    if (!user || !isVerified(user)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -714,9 +1017,9 @@ server.on('upgrade', (req, socket) => {
     user.lastSeen = Date.now();
     schedulePersist();
     if (!wasOnline) broadcastPresence(user); // to all, incl. the new socket
-    // Snapshot: tell the new socket who else is currently online.
-    for (const email of socketsByEmail.keys()) {
-      if (email === user.email) continue;
+    // Snapshot: tell the new socket which of ITS contacts are online.
+    for (const email of relatedEmails(user.email)) {
+      if (!socketsByEmail.has(email)) continue;
       const other = findUser(email);
       if (other) {
         conn.send({
@@ -725,6 +1028,8 @@ server.on('upgrade', (req, socket) => {
         });
       }
     }
+
+    flushSignals(user.email, conn); // deliver queued call offers/ICE
 
     conn.onClose = () => {
       const set = socketsByEmail.get(user.email);
@@ -739,7 +1044,12 @@ server.on('upgrade', (req, socket) => {
         }
       }
     };
+    const wsHits = [];
     conn.onMessage = (raw) => {
+      const nowMs = Date.now();
+      while (wsHits.length && nowMs - wsHits[0] > 60 * 1000) wsHits.shift();
+      wsHits.push(nowMs);
+      if (wsHits.length > 240) return conn.send({ type: 'error', error: 'Rate limited' });
       let msg;
       try { msg = JSON.parse(raw); } catch { return conn.send({ type: 'error', error: 'Invalid JSON' }); }
       if (!msg || typeof msg.type !== 'string') return conn.send({ type: 'error', error: 'Invalid message' });
@@ -751,6 +1061,7 @@ server.on('upgrade', (req, socket) => {
         if (Boolean(toEmail) === Boolean(groupId)) {
           return conn.send({ type: 'error', error: 'Exactly one of toEmail or groupId is required' });
         }
+        if (toEmail && toEmail === user.email) return conn.send({ type: 'error', error: 'Invalid recipient' });
         const event = { type: 'typing', fromEmail: user.email, toEmail: groupId ? null : toEmail, groupId };
         if (groupId) {
           const group = findGroup(groupId);
@@ -767,10 +1078,16 @@ server.on('upgrade', (req, socket) => {
       if (msg.type === 'signal') {
         const toEmail = normEmail(msg.toEmail);
         if (!toEmail || msg.data === undefined) return conn.send({ type: 'error', error: 'toEmail and data are required' });
+        if (toEmail === user.email) return conn.send({ type: 'error', error: 'Invalid recipient' });
         if (!findUser(toEmail)) return conn.send({ type: 'error', error: 'User not found' });
         if (isBlocked(user.email, toEmail)) return conn.send({ type: 'error', error: 'Blocked' });
-        const delivered = pushTo(toEmail, { type: 'signal', fromEmail: user.email, data: msg.data });
-        if (!delivered) conn.send({ type: 'error', error: 'Recipient offline' });
+        const event = { type: 'signal', fromEmail: user.email, data: msg.data };
+        const delivered = pushTo(toEmail, event);
+        if (!delivered) queueSignal(toEmail, event);
+        const kind = msg.data && typeof msg.data === 'object' ? msg.data.kind : '';
+        if (kind === 'call-offer') {
+          conn.send({ type: 'signal-ack', toEmail, delivered, queued: !delivered });
+        }
         return;
       }
       conn.send({ type: 'error', error: 'Unknown message type' });

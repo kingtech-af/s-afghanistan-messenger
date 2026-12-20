@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 /**
  * Tiny JSON store with atomic file writes (write temp file, fsync, rename).
@@ -56,6 +57,11 @@ function normalizeData(parsed) {
       u.lastSeen = typeof u.createdAt === 'number' ? u.createdAt : null;
     }
     if (typeof u.province !== 'string') u.province = '';
+    // Accounts created before email verification existed are verified.
+    if (typeof u.emailVerified !== 'boolean') u.emailVerified = true;
+    if (!u.verification || typeof u.verification !== 'object' || Array.isArray(u.verification)) {
+      u.verification = null;
+    }
   }
   for (const m of data.messages) {
     if (!m || typeof m !== 'object') continue;
@@ -76,6 +82,9 @@ function normalizeData(parsed) {
     }
     if (typeof g.adminEmail !== 'string' || !g.adminEmail) {
       g.adminEmail = g.members[0] || null;
+    }
+    if (!g.memberSince || typeof g.memberSince !== 'object' || Array.isArray(g.memberSince)) {
+      g.memberSince = {};
     }
     if (typeof g.name !== 'string') g.name = '';
     if (typeof g.createdAt !== 'number') g.createdAt = 0;
@@ -99,6 +108,20 @@ class Store {
     this.remoteToken = String(token);
     this.remoteKey = opts.upstashKey || process.env.UPSTASH_REDIS_KEY || 's-messenger:db';
     this._fetch = opts.fetchImpl || globalThis.fetch;
+    /* Optional at-rest encryption of the DB snapshot (local file AND the
+     * Upstash value), so a leaked Redis token or disk copy does not expose
+     * password hashes, sessions and message text. Set DB_ENCRYPTION_KEY to
+     * 32 bytes as hex (64 chars) or base64. Plaintext snapshots written
+     * before the key was set still load; new writes are encrypted. */
+    const rawKey = opts.encryptionKey ?? process.env.DB_ENCRYPTION_KEY ?? '';
+    this._encKey = null;
+    if (rawKey) {
+      const buf = /^[0-9a-fA-F]{64}$/.test(String(rawKey).trim())
+        ? Buffer.from(String(rawKey).trim(), 'hex')
+        : Buffer.from(String(rawKey).trim(), 'base64');
+      if (buf.length !== 32) throw new Error('DB_ENCRYPTION_KEY must be 32 bytes (hex or base64)');
+      this._encKey = buf;
+    }
     this.remoteEnabled = Boolean(this.remoteUrl && this.remoteToken);
     if (Boolean(this.remoteUrl) !== Boolean(this.remoteToken)) {
       console.error(
@@ -108,11 +131,28 @@ class Store {
     }
   }
 
+  _encryptSnapshot(plain) {
+    if (!this._encKey) return plain;
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', this._encKey, iv);
+    const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+    return 'enc:v1:' + Buffer.concat([iv, cipher.getAuthTag(), enc]).toString('base64');
+  }
+
+  _decryptSnapshot(stored) {
+    if (typeof stored !== 'string' || !stored.startsWith('enc:v1:')) return stored;
+    if (!this._encKey) throw new Error('DB snapshot is encrypted but DB_ENCRYPTION_KEY is not set');
+    const buf = Buffer.from(stored.slice('enc:v1:'.length), 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', this._encKey, buf.subarray(0, 12));
+    decipher.setAuthTag(buf.subarray(12, 28));
+    return Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString('utf8');
+  }
+
   /** Load local file (sync). Missing file = first boot. Corrupt file is moved aside, never wiped. */
   load() {
     try {
       const raw = fs.readFileSync(this.file, 'utf8');
-      this.data = normalizeData(JSON.parse(raw));
+      this.data = normalizeData(JSON.parse(this._decryptSnapshot(raw)));
     } catch (err) {
       if (err.code === 'ENOENT') return; // first boot
       const backup = `${this.file}.corrupt-${Date.now()}`;
@@ -140,7 +180,7 @@ class Store {
       await this.save();
       return 'remote-seeded';
     }
-    const parsed = typeof result === 'string' ? JSON.parse(result) : result;
+    const parsed = typeof result === 'string' ? JSON.parse(this._decryptSnapshot(result)) : result;
     this.data = normalizeData(parsed);
     return 'remote';
   }
@@ -184,7 +224,7 @@ class Store {
    * failure rejects (previous behaviour).
    */
   save() {
-    const snapshot = JSON.stringify(this.data);
+    const snapshot = this._encryptSnapshot(JSON.stringify(this.data));
     this._queue = this._queue.then(async () => {
       if (this.remoteEnabled) {
         await this._remoteCommand(['SET', this.remoteKey, snapshot]);
