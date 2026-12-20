@@ -779,6 +779,71 @@ async function handle(req, res) {
     return sendJson(res, 200, { ok: true, removed });
   }
 
+  /* ----- notification catch-up (v2.7) -----
+   * The Android foreground service keeps a WS open for instant message /
+   * call notifications while the UI is closed, and polls this endpoint
+   * as a catch-up so nothing is missed across socket drops or server
+   * restarts. Lightweight: no media payloads, text preview capped.
+   * `since` is a ms epoch; response carries serverTime so the client
+   * can advance its cursor without clock-skew duplicates (clients also
+   * dedupe by message id). Pending call offers/ends are included so a
+   * ringing call is noticed even if the WS push was lost; the full
+   * offer SDP stays in the /api/signals queue for the app UI. */
+  if (route === 'GET /api/events') {
+    if (rateLimited(`events:${me.email}`, 240, 60 * 1000)) {
+      return fail(res, 429, 'Too many requests, slow down');
+    }
+    const sinceRaw = Number(url.searchParams.get('since') || 0);
+    const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+    const blocked = new Set(store.data.blocks
+      .filter((b) => b.blockerEmail === me.email)
+      .map((b) => b.blockedEmail));
+    const myGroups = new Map();
+    for (const g of store.data.groups) {
+      if (g.members.includes(me.email)) myGroups.set(g.id, g);
+    }
+    const messages = store.data.messages
+      .filter((m) => {
+        if (m.deleted || m.fromEmail === me.email || !(m.ts > since)) return false;
+        if (m.groupId) {
+          const g = myGroups.get(m.groupId);
+          if (!g) return false;
+          const joined = (g.memberSince && g.memberSince[me.email]) || 0;
+          return m.ts >= joined;
+        }
+        return m.toEmail === me.email && !blocked.has(m.fromEmail);
+      })
+      .sort((a, b) => a.ts - b.ts)
+      .slice(-50)
+      .map((m) => {
+        const sender = findUser(m.fromEmail);
+        const g = m.groupId ? myGroups.get(m.groupId) : null;
+        return {
+          id: m.id,
+          fromEmail: m.fromEmail,
+          fromName: sender ? (sender.displayName || emailPrefix(m.fromEmail)) : emailPrefix(m.fromEmail),
+          toEmail: m.toEmail || null,
+          groupId: m.groupId || null,
+          groupName: g ? g.name : null,
+          kind: m.kind || 'text',
+          text: typeof m.text === 'string' ? m.text.slice(0, 500) : '',
+          ts: m.ts,
+        };
+      });
+    const calls = pruneSignals(me.email)
+      .filter((e) => e.event && e.event.data
+        && (e.event.data.kind === 'call-offer' || e.event.data.kind === 'call-end')
+        && !e.event.data.restart)
+      .map((e) => ({
+        id: e.event.data.id || null,
+        kind: e.event.data.kind,
+        fromEmail: e.event.fromEmail,
+        fromName: e.event.data.fromName || emailPrefix(e.event.fromEmail),
+        video: Boolean(e.event.data.video),
+      }));
+    return sendJson(res, 200, { serverTime: Date.now(), messages, calls });
+  }
+
   /* ----- groups ----- */
 
   if (route === 'POST /api/groups') {
