@@ -4,49 +4,195 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 
 /**
- * Tiny JSON-file store with atomic writes (write temp file, fsync, rename).
+ * Tiny JSON store with atomic file writes (write temp file, fsync, rename).
  * Zero dependencies and trivial to back up (copy one file).
- * LIMIT: single-process only, and the file must live on a persistent disk
- * to survive restarts (see README "Free-tier limits").
+ *
+ * Optional free external persistence (for hosts with an ephemeral disk,
+ * e.g. Render free): if UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN
+ * are set, the whole DB snapshot is also stored as one JSON string in
+ * Upstash Redis via its REST API (POST ["GET",key] / ["SET",key,value],
+ * Bearer-token auth — plain fetch, still zero dependencies). On boot the
+ * remote snapshot wins; if the key is empty, the local file (if any) seeds
+ * it. The local file is still written as a same-session cache/backup.
+ * If only one of the two env vars is set, remote mode stays OFF and a
+ * warning is logged — it never silently half-configures.
+ *
+ * LIMITS: single-process only (no locking between replicas). The snapshot
+ * is one Redis value, so the whole DB (incl. base64 media) is rewritten on
+ * every save — fine at small scale, not a real database. See README.
  */
-class Store {
-  constructor(file) {
-    this.file = file;
-    this.data = { users: [], messages: [], blocks: [], sessions: [] };
-    this._queue = Promise.resolve();
-  }
 
-  load() {
-    try {
-      const raw = fs.readFileSync(this.file, 'utf8');
-      const parsed = JSON.parse(raw);
-      for (const k of ['users', 'messages', 'blocks', 'sessions']) {
-        if (!Array.isArray(parsed[k])) throw new Error(`bad shape: ${k}`);
-      }
-      this.data = parsed;
-    } catch (err) {
-      if (err.code === 'ENOENT') return; // first boot
-      // Never silently wipe accounts: keep the corrupt file for recovery.
-      const backup = `${this.file}.corrupt-${Date.now()}`;
-      try { fs.renameSync(this.file, backup); } catch { /* ignore */ }
-      console.error(`[store] data file unreadable (${err.message}); moved to ${backup}, starting empty`);
+const KEYS = ['users', 'messages', 'blocks', 'sessions', 'groups'];
+
+function emptyData() {
+  return { users: [], messages: [], blocks: [], sessions: [], groups: [] };
+}
+
+const emailPrefix = (email) => String(email || '').split('@')[0] || '';
+
+/**
+ * Normalize a parsed snapshot to the current shape, backward-compatibly:
+ * old db.json files (no `groups`, users without displayName/online/lastSeen,
+ * messages without kind/groupId/readBy/...) load fine with defaults filled.
+ * Throws only on a genuinely corrupt shape (a known key that is not an array).
+ */
+function normalizeData(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('bad shape: root is not an object');
+  }
+  const data = emptyData();
+  for (const k of KEYS) {
+    if (parsed[k] === undefined) continue; // missing key = old file, default []
+    if (!Array.isArray(parsed[k])) throw new Error(`bad shape: ${k}`);
+    data[k] = parsed[k];
+  }
+  for (const u of data.users) {
+    if (!u || typeof u !== 'object') continue;
+    if (typeof u.displayName !== 'string' || !u.displayName.trim()) {
+      u.displayName = emailPrefix(u.email);
+    }
+    u.online = false; // presence is live-only; nobody is online at boot
+    if (typeof u.lastSeen !== 'number') {
+      u.lastSeen = typeof u.createdAt === 'number' ? u.createdAt : null;
+    }
+    if (typeof u.province !== 'string') u.province = '';
+  }
+  for (const m of data.messages) {
+    if (!m || typeof m !== 'object') continue;
+    if (typeof m.kind !== 'string') m.kind = 'text';
+    if (m.toEmail === undefined) m.toEmail = null;
+    if (m.groupId === undefined) m.groupId = null;
+    if (typeof m.text !== 'string') m.text = '';
+    if (m.mediaBase64 === undefined) m.mediaBase64 = null;
+    if (m.mediaMime === undefined) m.mediaMime = null;
+    if (m.durationSec === undefined) m.durationSec = null;
+    if (!Array.isArray(m.readBy)) m.readBy = [];
+    if (typeof m.deleted !== 'boolean') m.deleted = false;
+  }
+  for (const g of data.groups) {
+    if (!g || typeof g !== 'object') continue;
+    if (!Array.isArray(g.members)) {
+      g.members = Array.isArray(g.memberEmails) ? [...g.memberEmails] : [];
+    }
+    if (typeof g.adminEmail !== 'string' || !g.adminEmail) {
+      g.adminEmail = g.members[0] || null;
+    }
+    if (typeof g.name !== 'string') g.name = '';
+    if (typeof g.createdAt !== 'number') g.createdAt = 0;
+  }
+  return data;
+}
+
+class Store {
+  /**
+   * @param {string} file local JSON file path
+   * @param {object} [opts] overrides for tests: {upstashUrl, upstashToken, upstashKey, fetchImpl}
+   */
+  constructor(file, opts = {}) {
+    this.file = file;
+    this.data = emptyData();
+    this._queue = Promise.resolve();
+
+    const url = opts.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
+    const token = opts.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
+    this.remoteUrl = String(url).replace(/\/+$/, '');
+    this.remoteToken = String(token);
+    this.remoteKey = opts.upstashKey || process.env.UPSTASH_REDIS_KEY || 's-messenger:db';
+    this._fetch = opts.fetchImpl || globalThis.fetch;
+    this.remoteEnabled = Boolean(this.remoteUrl && this.remoteToken);
+    if (Boolean(this.remoteUrl) !== Boolean(this.remoteToken)) {
+      console.error(
+        '[store] WARNING: only one of UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN ' +
+        'is set — remote persistence is OFF, using local file only.'
+      );
     }
   }
 
-  /** Persist current state; calls are serialized so writes never interleave. */
+  /** Load local file (sync). Missing file = first boot. Corrupt file is moved aside, never wiped. */
+  load() {
+    try {
+      const raw = fs.readFileSync(this.file, 'utf8');
+      this.data = normalizeData(JSON.parse(raw));
+    } catch (err) {
+      if (err.code === 'ENOENT') return; // first boot
+      const backup = `${this.file}.corrupt-${Date.now()}`;
+      try { fs.renameSync(this.file, backup); } catch { /* ignore */ }
+      console.error(`[store] data file unreadable (${err.message}); moved to ${backup}, starting empty`);
+      this.data = emptyData();
+    }
+  }
+
+  /**
+   * Boot load. File mode: sync load. Remote mode: fetch the snapshot from
+   * Upstash; an empty key seeds from the local file and pushes it up.
+   * Rejects if remote mode is configured but unreachable/unreadable, so the
+   * server fails closed instead of overwriting the remote DB with an
+   * empty local one. Returns 'file' | 'remote' | 'remote-seeded'.
+   */
+  async init() {
+    if (!this.remoteEnabled) {
+      this.load();
+      return 'file';
+    }
+    const result = await this._remoteCommand(['GET', this.remoteKey]);
+    if (result === null || result === undefined) {
+      this.load(); // seed from local file if present (usually empty on Render)
+      await this.save();
+      return 'remote-seeded';
+    }
+    const parsed = typeof result === 'string' ? JSON.parse(result) : result;
+    this.data = normalizeData(parsed);
+    return 'remote';
+  }
+
+  async _remoteCommand(command) {
+    if (typeof this._fetch !== 'function') throw new Error('fetch unavailable (Node >= 18 required)');
+    const res = await this._fetch(this.remoteUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.remoteToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(command),
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+        ? AbortSignal.timeout(10000)
+        : undefined,
+    });
+    if (!res.ok) throw new Error(`Upstash REST ${command[0]} failed: HTTP ${res.status}`);
+    const json = await res.json();
+    if (json && json.error) throw new Error(`Upstash REST ${command[0]} error: ${json.error}`);
+    return json ? json.result : null;
+  }
+
+  async _writeFile(snapshot) {
+    await fsp.mkdir(path.dirname(this.file), { recursive: true });
+    const tmp = `${this.file}.tmp-${process.pid}`;
+    const fh = await fsp.open(tmp, 'w', 0o600);
+    try {
+      await fh.writeFile(snapshot);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await fsp.rename(tmp, this.file); // atomic on same filesystem
+  }
+
+  /**
+   * Persist current state; calls are serialized so writes never interleave.
+   * Remote mode: the Upstash SET is authoritative and its failure rejects;
+   * the local file write is then best-effort cache. File mode: file write
+   * failure rejects (previous behaviour).
+   */
   save() {
     const snapshot = JSON.stringify(this.data);
     this._queue = this._queue.then(async () => {
-      await fsp.mkdir(path.dirname(this.file), { recursive: true });
-      const tmp = `${this.file}.tmp-${process.pid}`;
-      const fh = await fsp.open(tmp, 'w', 0o600);
-      try {
-        await fh.writeFile(snapshot);
-        await fh.sync();
-      } finally {
-        await fh.close();
+      if (this.remoteEnabled) {
+        await this._remoteCommand(['SET', this.remoteKey, snapshot]);
+        await this._writeFile(snapshot).catch((err) =>
+          console.error(`[store] local cache write failed (remote OK): ${err.message}`));
+      } else {
+        await this._writeFile(snapshot);
       }
-      await fsp.rename(tmp, this.file); // atomic on same filesystem
     });
     return this._queue;
   }
@@ -54,4 +200,4 @@ class Store {
   async flush() { await this._queue; }
 }
 
-module.exports = { Store };
+module.exports = { Store, normalizeData, emptyData };
