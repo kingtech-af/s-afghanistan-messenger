@@ -31,6 +31,7 @@ const AUTH_RATE_LIMIT = parseInt(process.env.AUTH_RATE_LIMIT || '60', 10); // pe
 const BODY_LIMIT = 600 * 1024; // fits 300KB media as base64 (~400KB) + JSON overhead
 const TEXT_LIMIT = 4000;
 const IMAGE_LIMIT = 300 * 1024; // decoded bytes
+const AVATAR_LIMIT = 60 * 1024; // decoded bytes (app sends ~256px JPEG)
 const VOICE_LIMIT = 200 * 1024; // decoded bytes
 const GROUP_MAX_MEMBERS = 100; // including the creator/admin
 const SEARCH_MAX = 20;
@@ -71,6 +72,11 @@ function publicUser(u) {
     email: u.email,
     province: u.province,
     displayName: u.displayName || emailPrefix(u.email),
+    // v2.11 profile photo (small square JPEG/PNG/WebP, base64) or null;
+    // clients fall back to the initial-letter avatar when null.
+    avatarBase64: u.avatarBase64 || null,
+    avatarMime: u.avatarBase64 ? (u.avatarMime || 'image/jpeg') : null,
+    avatarUpdatedAt: u.avatarBase64 ? (u.avatarUpdatedAt || null) : null,
     emailVerified: u.emailVerified !== false,
     online: Boolean(u.online),
     lastSeen: typeof u.lastSeen === 'number' ? u.lastSeen : null,
@@ -490,7 +496,7 @@ function authUser(req) {
 }
 
 /** Validate/normalize media payload. Returns {mediaBase64, mediaMime} or {error, status}. */
-function parseMedia(kind, body) {
+function parseMedia(kind, body, limitOverride) {
   let mediaBase64 = typeof body.mediaBase64 === 'string' ? body.mediaBase64.trim() : '';
   let mediaMime = cleanStr(body.mediaMime) || '';
   mediaMime = mediaMime.toLowerCase();
@@ -511,7 +517,7 @@ function parseMedia(kind, body) {
   }
   const buf = Buffer.from(mediaBase64, 'base64');
   const decoded = buf.length;
-  const limit = kind === 'image' ? IMAGE_LIMIT : VOICE_LIMIT;
+  const limit = limitOverride || (kind === 'image' ? IMAGE_LIMIT : VOICE_LIMIT);
   if (decoded > limit) {
     return { error: `${kind} too large (max ${Math.floor(limit / 1024)}KB decoded)`, status: 413 };
   }
@@ -628,6 +634,7 @@ async function handle(req, res) {
         email, province, displayName,
         online: false, lastSeen: Date.now(),
         passwordHash, createdAt: Date.now(),
+        avatarBase64: null, avatarMime: null, avatarUpdatedAt: null,
         emailVerified: !EMAIL_CFG.enabled, verification: null,
       };
       store.data.users.push(user);
@@ -720,9 +727,51 @@ async function handle(req, res) {
       me.province = province;
       changed = true;
     }
-    if (!changed) return fail(res, 400, 'displayName or province is required');
+    // v2.11 profile photo: upload (avatarBase64+avatarMime, signature
+    // checked, 60KB cap) or remove (removeAvatar:true / avatarBase64:null).
+    if (body.removeAvatar === true || body.avatarBase64 === null) {
+      me.avatarBase64 = null;
+      me.avatarMime = null;
+      me.avatarUpdatedAt = null;
+      changed = true;
+    } else if (body.avatarBase64 !== undefined) {
+      const media = parseMedia('image', {
+        mediaBase64: body.avatarBase64,
+        mediaMime: body.avatarMime || 'image/jpeg',
+      }, AVATAR_LIMIT);
+      if (media.error) return fail(res, media.status, media.error);
+      me.avatarBase64 = media.mediaBase64;
+      me.avatarMime = media.mediaMime;
+      me.avatarUpdatedAt = Date.now();
+      changed = true;
+    }
+    if (!changed) {
+      return fail(res, 400, 'displayName, province or avatar is required');
+    }
     await store.save();
+    // Let conversation partners / group co-members refresh name+photo
+    // live; own other devices too. (Presence-style audience, no strangers.)
+    const event = { type: 'profile-updated', user: publicUser(me) };
+    for (const email of relatedEmails(me.email)) pushTo(email, event);
+    pushTo(me.email, event);
     return sendJson(res, 200, { user: publicUser(me) });
+  }
+
+  // v2.11: batch-refresh known contacts' profiles (name/photo/presence)
+  // for the chat list, without a directory search per contact.
+  if (route === 'GET /api/users/profiles') {
+    if (rateLimited(`profiles:${me.email}`, 120, 60 * 1000)) {
+      return fail(res, 429, 'Too many requests, slow down');
+    }
+    const emails = [...new Set(String(url.searchParams.get('emails') || '')
+      .split(',').map(normEmail).filter(Boolean))].slice(0, 50);
+    if (!emails.length) return fail(res, 400, 'emails query parameter is required');
+    const users = emails
+      .map((e) => findUser(e))
+      .filter((u) => u && isVerified(u) &&
+        (u.email === me.email || !isBlocked(me.email, u.email)))
+      .map(publicUser);
+    return sendJson(res, 200, { users });
   }
 
   if (route === 'GET /api/users/search') {
