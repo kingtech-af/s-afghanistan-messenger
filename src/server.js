@@ -13,8 +13,8 @@
  * PASS + EMAIL_FROM (see src/email.js; without a provider, verification is
  * disabled and signup works exactly as before).
  * Arabzada AI: AI_API_KEY (+ AI_BASE_URL OpenAI-compatible, AI_MODEL) for a
- * free-tier key (e.g. Groq); without a key it uses the free keyless
- * Pollinations Classic API (strict shared rate limit, best effort).
+ * free-tier key (e.g. Groq); without a key, src/ai.js tries several free
+ * keyless providers (Kilo/OVH/LLM7/Pollinations) with fallbacks.
  */
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -22,6 +22,7 @@ const path = require('node:path');
 const { Store } = require('./store');
 const { handleUpgrade } = require('./ws');
 const { emailConfig, sendVerificationEmail } = require('./email');
+const { askAi } = require('./ai');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -829,8 +830,7 @@ async function handle(req, res) {
     return sendJson(res, 200, { user: p });
   }
 
-  /* Arabzada AI assistant. Real model only: free-tier key if configured
-   * (AI_API_KEY, OpenAI-compatible), else keyless Pollinations Classic.
+  /* Arabzada AI assistant. Real model only, via src/ai.js provider chain.
    * Never canned answers; provider failure returns a Persian error. */
   if (route === 'POST /api/ai/chat') {
     if (rateLimited(`ai:${me.email}`, 30, 60 * 60 * 1000)) {
@@ -851,55 +851,30 @@ async function handle(req, res) {
     const lang = ['fa', 'ps', 'en', 'ar'].includes(body.lang) ? body.lang : 'fa';
     const langName = { fa: 'Persian (Farsi)', ps: 'Pashto', en: 'English', ar: 'Arabic' }[lang];
     const system = 'You are Arabzada, the smart assistant inside the S+ messenger app. '
+      + 'Your name is Arabzada; never say you are another AI, model or company. '
       + `Always reply in simple, friendly ${langName}, unless the user writes in another language. `
       + 'Keep answers short and useful. If you do not know something, say so honestly.';
     try {
       let reply = ''; let provider = '';
       if (process.env.AI_MOCK === '1') { // tests only
         reply = 'پاسخ آزمایشی Arabzada: ' + message; provider = 'mock';
-      } else if (process.env.AI_API_KEY) {
-        provider = 'keyed';
-        const base = (process.env.AI_BASE_URL ||
-          'https://api.groq.com/openai/v1').replace(/\/$/, '');
-        const r = await fetch(base + '/chat/completions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json',
-            Authorization: `Bearer ${process.env.AI_API_KEY}` },
-          body: JSON.stringify({
-            model: process.env.AI_MODEL || 'openai/gpt-oss-20b',
-            messages: [{ role: 'system', content: system },
-              ...history, { role: 'user', content: message }],
-            max_tokens: 700,
-          }),
-          signal: AbortSignal.timeout(45000),
-        });
-        if (!r.ok) throw new Error('ai provider ' + r.status);
-        const j = await r.json();
-        reply = j.choices?.[0]?.message?.content?.trim() || '';
       } else {
-        provider = 'pollinations-free';
-        const convo = history.map((h) =>
-          (h.role === 'user' ? 'کاربر: ' : 'Arabzada: ') + h.content)
-          .join('\n');
-        const prompt = (convo ? convo + '\n' : '') + 'کاربر: ' + message;
-        const u = 'https://text.pollinations.ai/' +
-          encodeURIComponent(prompt) + '?system=' +
-          encodeURIComponent(system);
-        const r = await fetch(u, { signal: AbortSignal.timeout(60000) });
-        if (r.status === 402 || r.status === 429) {
-          return sendJson(res, 429, {
-            error: 'AI free limit', errorCode: 'AI_RATE_LIMIT',
-            messageFa: 'سهمیه رایگان Arabzada فعلاً تمام شده است؛ '
-              + 'چند دقیقه بعد دوباره بپرس.',
-          });
-        }
-        if (!r.ok) throw new Error('ai provider ' + r.status);
-        reply = (await r.text()).trim();
+        // Multi-provider free chain (see src/ai.js): keyed Groq if
+        // configured, else Kilo/OVH/LLM7/Pollinations keyless fallbacks
+        // with retries, circuit breakers and cache. Real answers only.
+        ({ reply, provider } = await askAi({ system, history, message }));
       }
       if (!reply) throw new Error('empty ai reply');
       return sendJson(res, 200, { reply: reply.slice(0, 8000), provider });
     } catch (err) {
       console.error('[ai] ' + err.message);
+      if (err.rateLimited) {
+        return sendJson(res, 429, {
+          error: 'AI free limit', errorCode: 'AI_RATE_LIMIT',
+          messageFa: 'سهمیه رایگان Arabzada فعلاً تمام شده است؛ '
+            + 'چند دقیقه بعد دوباره بپرس.',
+        });
+      }
       return sendJson(res, 502, {
         error: 'AI unavailable', errorCode: 'AI_UNAVAILABLE',
         messageFa: 'Arabzada فعلاً جواب نمی‌دهد؛ اینترنت یا سرویس هوش مصنوعی '
