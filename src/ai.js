@@ -39,15 +39,18 @@ function providerList(env = process.env) {
       name: 'keyed',
       url: (env.AI_BASE_URL || 'https://api.groq.com/openai/v1')
         .replace(/\/$/, '') + '/chat/completions',
-      model: env.AI_MODEL || 'openai/gpt-oss-20b',
+      model: env.AI_MODEL || 'llama-3.3-70b-versatile',
       headers: { Authorization: `Bearer ${env.AI_API_KEY}` },
       retries: 1,
     });
   }
+  // Strongest free models first (live-tested 2026-12-21 for fa/ps/ar/en
+  // quality + speed): Solar Mini 4.5 (34B MoE, fast, good Persian/Arabic),
+  // Kilo auto-free router, INTELLECT-4, OpenRouter free router; small
+  // models only as last-resort fallbacks.
   for (const model of splitEnv(env.AI_KILO_MODELS, [
-    'recursive/flint-v1.1:free',
-    'liquid/lfm-3-1.7b:free',
-    'nvidia/nemotron-3.5-lightning:free',
+    'upstage/solar-mini-4-5-free',
+    'kilo-auto/free',
   ])) {
     list.push({
       name: 'kilo-free',
@@ -56,10 +59,21 @@ function providerList(env = process.env) {
     });
   }
   for (const model of splitEnv(env.AI_OVH_MODELS,
-    ['gpt-oss-20b', 'Qwen3.5-9B'])) {
+    ['DeepSeek-V4.1-Flash-1017', 'Qwen3.8-27B', 'Meta-Llama-3_3-70B-Instruct', 'gpt-oss-20b'])) {
     list.push({
       name: 'ovh-free',
       url: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions',
+      model, headers: {}, retries: 0,
+    });
+  }
+  for (const model of splitEnv(env.AI_KILO_MODELS_2, [
+    'prime-intellect/intellect-4:free',
+    'openrouter/free',
+    'recursive/flint-v1.1:free',
+  ])) {
+    list.push({
+      name: 'kilo-free-2',
+      url: 'https://api.kilo.ai/api/gateway/v1/chat/completions',
       model, headers: {}, retries: 0,
     });
   }
@@ -119,7 +133,9 @@ async function attempt(provider, messages, timeoutMs, fetchImpl) {
         messages: msgs,
         // Reasoning models spend tokens thinking; 700 was not always
         // enough to reach visible content.
-        max_tokens: 1200,
+        max_tokens: 1600,
+        temperature: 0.4,
+        top_p: 0.9,
       }),
       signal: AbortSignal.timeout(timeoutMs),
     });

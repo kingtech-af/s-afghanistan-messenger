@@ -844,16 +844,27 @@ async function handle(req, res) {
     if (!message || message.length > 2000) {
       return fail(res, 400, 'message is required (max 2000 chars)');
     }
-    const history = Array.isArray(body.history) ? body.history.slice(-8)
+    const clientHistory = Array.isArray(body.history) ? body.history.slice(-12)
       .filter((h) => h && (h.role === 'user' || h.role === 'assistant') &&
-        typeof h.content === 'string' && h.content.length <= 2000)
+        typeof h.content === 'string' && h.content.length <= 3000)
       .map((h) => ({ role: h.role, content: h.content })) : [];
+    // Per-user conversation memory on the server (last 12 turns), so
+    // Arabzada remembers context even after reinstall / on another phone.
+    const serverHistory = Array.isArray(me.aiHistory) ? me.aiHistory : [];
+    const history = (clientHistory.length >= serverHistory.length
+      ? clientHistory : serverHistory).slice(-12);
     const lang = ['fa', 'ps', 'en', 'ar'].includes(body.lang) ? body.lang : 'fa';
     const langName = { fa: 'Persian (Farsi)', ps: 'Pashto', en: 'English', ar: 'Arabic' }[lang];
     const system = 'You are Arabzada, the smart assistant inside the S+ messenger app. '
       + 'Your name is Arabzada; never say you are another AI, model or company. '
-      + `Always reply in simple, friendly ${langName}, unless the user writes in another language. `
-      + 'Keep answers short and useful. If you do not know something, say so honestly.';
+      + `Reply in clear, natural ${langName} (match the user's language if they switch). `
+      + 'Be genuinely helpful: answer directly first, then explain with short steps or examples when useful. '
+      + 'For writing/translation tasks, give the finished text ready to copy. '
+      + 'Use the conversation history to remember names, topics and earlier answers. '
+      + 'Be accurate: do simple maths carefully step by step; if unsure or information may be outdated, say so honestly instead of guessing. '
+      + 'You have no live internet, camera or access to the user\'s chats/files; say so if asked. '
+      + 'Keep simple questions short; give detailed answers only when the question needs it. '
+      + 'Use simple words a beginner understands, and friendly tone.';
     try {
       let reply = ''; let provider = '';
       if (process.env.AI_MOCK === '1') { // tests only
@@ -865,7 +876,12 @@ async function handle(req, res) {
         ({ reply, provider } = await askAi({ system, history, message }));
       }
       if (!reply) throw new Error('empty ai reply');
-      return sendJson(res, 200, { reply: reply.slice(0, 8000), provider });
+      const cleanReply = reply.slice(0, 8000);
+      me.aiHistory = [...history,
+        { role: 'user', content: message.slice(0, 3000) },
+        { role: 'assistant', content: cleanReply.slice(0, 3000) }].slice(-12);
+      store.save().catch(() => {});
+      return sendJson(res, 200, { reply: cleanReply, provider });
     } catch (err) {
       console.error('[ai] ' + err.message);
       if (err.rateLimited) {
