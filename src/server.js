@@ -180,7 +180,7 @@ async function sendCode(user, code) {
     }
     return true;
   } catch (err) {
-    console.error(`[${channel}] verification send failed for ${user.email}: ${err.message}`);
+    console.error(`[${channel}] verification send failed via ${channel==='email'?EMAIL_CFG.provider+' '+EMAIL_CFG.smtpHost+':'+EMAIL_CFG.smtpPort:channel}: ${err.message}`);
     return false;
   }
 }
@@ -679,8 +679,9 @@ async function handle(req, res) {
       if (Date.now() - last < EMAIL_RESEND_COOLDOWN_MS) return generic();
       const code = newVerificationCode(user, channel);
       await store.save();
-      await sendCode(user, code);
-      return generic();
+      const sent = await sendCode(user, code);
+      return sendJson(res, 200, { ok: true, codeSent: sent, emailSent: sent,
+        messageFa: sent ? 'کد جدید فرستاده شد.' : 'ارسال کد ممکن نشد؛ کمی بعد دوباره کوشش کن.' });
     }
 
     if (route === 'POST /api/register') {
@@ -710,6 +711,26 @@ async function handle(req, res) {
       const taken = () => method === 'phone'
         ? Boolean(findUserByPhone(phone) || findUser(regEmail))
         : Boolean(findUser(email));
+      // v2.17: an unverified email account is not a dead end. Re-registering
+      // resends a fresh code (respecting cooldown) so the owner can finish
+      // verification; the stored password is NOT changed here.
+      const existing = method === 'email' ? findUser(email) : null;
+      if (existing && needsCode(existing) && EMAIL_CFG.enabled) {
+        const v = existing.verification;
+        const usable = v && v.expiresAt >= Date.now() &&
+          v.attempts < EMAIL_CODE_MAX_ATTEMPTS;
+        let sent = false;
+        if (!usable || Date.now() - v.lastSentAt >= EMAIL_RESEND_COOLDOWN_MS) {
+          const code = newVerificationCode(existing, 'email');
+          await store.save();
+          sent = await sendCode(existing, code);
+        }
+        return sendJson(res, 200, {
+          needsVerification: true, method: 'email', email,
+          emailSent: sent, codeSent: sent, existingUnverified: true,
+          messageFa: 'این ایمیل قبلاً ثبت شده ولی تأیید نشده است؛ کد تأیید را وارد کن.',
+        });
+      }
       if (taken()) return sendJson(res, 409, {
         error: method === 'phone' ? 'Phone already registered' : 'Email already registered',
         errorCode: 'ALREADY_REGISTERED',

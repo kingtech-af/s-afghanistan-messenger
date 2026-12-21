@@ -22,12 +22,13 @@
 const net = require('node:net');
 const tls = require('node:tls');
 
+const cleanEnv = (v) => String(v || '').trim().replace(/^["']|["']$/g, '').trim();
 function emailConfig(env = process.env) {
-  const resendKey = (env.RESEND_API_KEY || '').trim();
-  const smtpHost = (env.SMTP_HOST || '').trim();
-  const smtpUser = (env.SMTP_USER || '').trim();
-  const smtpPass = env.SMTP_PASS || '';
-  const from = (env.EMAIL_FROM || '').trim();
+  const resendKey = cleanEnv(env.RESEND_API_KEY);
+  const smtpHost = cleanEnv(env.SMTP_HOST);
+  const smtpUser = cleanEnv(env.SMTP_USER);
+  const smtpPass = cleanEnv(env.SMTP_PASS);
+  const from = cleanEnv(env.EMAIL_FROM);
   let provider = null;
   if (resendKey) provider = 'resend';
   else if (smtpHost && smtpUser && smtpPass) provider = 'smtp';
@@ -86,7 +87,8 @@ function smtpSend(cfg, to, code, ttlMinutes) {
   const bodyB64 = Buffer.from(msg.text.replace(/\n/g, '\r\n'), 'utf8').toString('base64')
     .replace(/(.{76})/g, '$1\r\n');
   const data =
-    `From: ${cfg.from}\r\nTo: ${to}\r\n` +
+    `From: ${cfg.from}\r\nTo: ${to}\r\nDate: ${new Date().toUTCString()}\r\n` +
+    `Message-ID: <${Date.now()}.${Math.random().toString(36).slice(2)}@s-plus>\r\n` +
     `Subject: =?UTF-8?B?${subjectB64}?=\r\n` +
     'MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n' +
     `Content-Transfer-Encoding: base64\r\n\r\n${bodyB64}\r\n.\r\n`;
@@ -171,7 +173,17 @@ async function sendVerificationEmail(to, code, ttlMinutes, opts = {}) {
   const cfg = opts.config || emailConfig(opts.env);
   if (!cfg.enabled) return false;
   if (cfg.provider === 'resend') await sendViaResend(cfg, to, code, ttlMinutes, opts.fetchImpl);
-  else await smtpSend(cfg, to, code, ttlMinutes);
+  else {
+    try { await smtpSend(cfg, to, code, ttlMinutes); }
+    catch (err) {
+      // Brevo/Gmail also accept implicit TLS on 465; if 587 STARTTLS is
+      // blocked/rejected by the host, retry once on 465 before giving up.
+      if (cfg.smtpPort === 587) {
+        console.error(`[email] SMTP 587 failed (${err.message}); retrying 465`);
+        await smtpSend({ ...cfg, smtpPort: 465 }, to, code, ttlMinutes);
+      } else throw err;
+    }
+  }
   return true;
 }
 
