@@ -799,10 +799,11 @@ async function handle(req, res) {
       .filter((h) => h && (h.role === 'user' || h.role === 'assistant') &&
         typeof h.content === 'string' && h.content.length <= 2000)
       .map((h) => ({ role: h.role, content: h.content })) : [];
-    const system = 'تو Arabzada هستی، دستیار هوشمند داخل اپلیکیشن پیام‌رسان S+ '
-      + 'برای مردم افغانستان. همیشه به فارسی ساده و دوستانه جواب بده، '
-      + 'مگر اینکه کاربر به زبان دیگری بنویسد. جواب‌ها کوتاه و مفید باشد. '
-      + 'اگر چیزی را نمی‌دانی صادقانه بگو.';
+    const lang = ['fa', 'ps', 'en', 'ar'].includes(body.lang) ? body.lang : 'fa';
+    const langName = { fa: 'Persian (Farsi)', ps: 'Pashto', en: 'English', ar: 'Arabic' }[lang];
+    const system = 'You are Arabzada, the smart assistant inside the S+ messenger app. '
+      + `Always reply in simple, friendly ${langName}, unless the user writes in another language. `
+      + 'Keep answers short and useful. If you do not know something, say so honestly.';
     try {
       let reply = ''; let provider = '';
       if (process.env.AI_MOCK === '1') { // tests only
