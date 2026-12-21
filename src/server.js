@@ -12,6 +12,8 @@
  * email verification: RESEND_API_KEY + EMAIL_FROM, or SMTP_HOST/PORT/USER/
  * PASS + EMAIL_FROM (see src/email.js; without a provider, verification is
  * disabled and signup works exactly as before).
+ * Phone signup (v2.15): SMS code via Twilio/Vonage/webhook env (src/sms.js);
+ * without an SMS provider, phone signup returns 503 SMS_NOT_CONFIGURED.
  * Arabzada AI: AI_API_KEY (+ AI_BASE_URL OpenAI-compatible, AI_MODEL) for a
  * free-tier key (e.g. Groq); without a key, src/ai.js tries several free
  * keyless providers (Kilo/OVH/LLM7/Pollinations) with fallbacks.
@@ -22,6 +24,7 @@ const path = require('node:path');
 const { Store } = require('./store');
 const { handleUpgrade } = require('./ws');
 const { emailConfig, sendVerificationEmail } = require('./email');
+const { smsConfig, sendVerificationSms } = require('./sms');
 const { askAi } = require('./ai');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -54,6 +57,11 @@ if (EMAIL_CFG.enabled) {
 } else if (EMAIL_CFG.provider) {
   console.log('[email] verification force-disabled (EMAIL_VERIFICATION=off)');
 }
+/* Phone signup (v2.15): same 6-digit code rules as email, delivered by SMS.
+ * Active only when an SMS provider is configured (src/sms.js). */
+const SMS_CFG = smsConfig();
+if (SMS_CFG.enabled) console.log(`[sms] phone verification enabled via ${SMS_CFG.provider}`);
+else console.log('[sms] no SMS provider configured; phone signup disabled');
 
 const store = new Store(DATA_FILE);
 let storeLoaded = false;
@@ -79,11 +87,35 @@ function publicUser(u) {
     avatarMime: u.avatarBase64 ? (u.avatarMime || 'image/jpeg') : null,
     avatarUpdatedAt: u.avatarBase64 ? (u.avatarUpdatedAt || null) : null,
     emailVerified: u.emailVerified !== false,
+    // v2.15 phone accounts: phone is the public identifier; email holds an
+    // internal key (digits@phone.splus) so chats/groups keep working.
+    phone: u.phone || null,
+    phoneVerified: u.phone ? u.phoneVerified !== false : false,
+    accountType: u.phone && String(u.email).endsWith('@phone.splus')
+      ? 'phone' : 'email',
     online: Boolean(u.online),
     lastSeen: typeof u.lastSeen === 'number' ? u.lastSeen : null,
   };
 }
 const findUser = (email) => store.data.users.find((u) => u.email === email);
+/* v2.15 phone identifiers: stored E.164 (+<dial><number>, 7-15 digits). */
+const PHONE_RE = /^\+[1-9][0-9]{6,14}$/;
+const normPhone = (v) => {
+  if (typeof v !== 'string') return '';
+  let t = v.replace(/[\s\-().]/g, '');
+  if (t.startsWith('00')) t = '+' + t.slice(2);
+  return PHONE_RE.test(t) ? t : '';
+};
+const findUserByPhone = (phone) =>
+  phone ? store.data.users.find((u) => u.phone === phone) : undefined;
+const phoneInternalEmail = (phone) => `${phone.slice(1)}@phone.splus`;
+/* Login/verify identifier: an email, or a phone number. */
+function findByIdentifier(raw) {
+  const t = typeof raw === 'string' ? raw.trim() : '';
+  if (t.includes('@')) return findUser(normEmail(t));
+  const phone = normPhone(t);
+  return phone ? findUserByPhone(phone) : undefined;
+}
 const findGroup = (id) => store.data.groups.find((g) => g.id === id);
 /* v2.8: every account gets a unique 8-digit numeric S+ ID (username).
  * Existing accounts are assigned one on first request after deploy. */
@@ -126,9 +158,10 @@ const tokenHash = (t) => crypto.createHash('sha256').update(t).digest('hex');
 /* ---- email verification helpers ---- */
 const codeHash = (user, code) =>
   crypto.createHash('sha256').update(`${user.id}:${code}`).digest('hex');
-function newVerificationCode(user) {
+function newVerificationCode(user, channel) {
   const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
   user.verification = {
+    channel: channel || 'email',
     codeHash: codeHash(user, code),
     expiresAt: Date.now() + EMAIL_CODE_TTL_MS,
     attempts: 0,
@@ -137,15 +170,29 @@ function newVerificationCode(user) {
   return code;
 }
 async function sendCode(user, code) {
+  const channel = (user.verification && user.verification.channel) || 'email';
   try {
-    await sendVerificationEmail(user.email, code, Math.round(EMAIL_CODE_TTL_MS / 60000), { config: EMAIL_CFG });
+    if (channel === 'phone') {
+      await sendVerificationSms(user.phone, code,
+        Math.round(EMAIL_CODE_TTL_MS / 60000), { config: SMS_CFG });
+    } else {
+      await sendVerificationEmail(user.email, code, Math.round(EMAIL_CODE_TTL_MS / 60000), { config: EMAIL_CFG });
+    }
     return true;
   } catch (err) {
-    console.error(`[email] verification send failed for ${user.email}: ${err.message}`);
+    console.error(`[${channel}] verification send failed for ${user.email}: ${err.message}`);
     return false;
   }
 }
-const isVerified = (u) => !EMAIL_CFG.enabled || u.emailVerified !== false;
+/* An account is usable when its signup channel is verified. Legacy/email
+ * accounts keep the old rule; phone accounts need phoneVerified. */
+const isVerified = (u) => {
+  if (u.phone && String(u.email).endsWith('@phone.splus')) {
+    return u.phoneVerified !== false;
+  }
+  return !EMAIL_CFG.enabled || u.emailVerified !== false;
+};
+const needsCode = (u) => !isVerified(u);
 
 function publicGroup(g) {
   return {
@@ -551,9 +598,22 @@ async function handle(req, res) {
   if (route === 'GET /health') return sendJson(res, 200, { ok: true });
   if (route === 'GET /') return sendJson(res, 200, { ok: true, service: 'S+' });
 
+  // What signup options this server can actually deliver codes for, so
+  // the app never promises an SMS/email code it cannot send.
+  if (route === 'GET /api/auth-options') {
+    return sendJson(res, 200, {
+      emailSignup: true,
+      emailCode: EMAIL_CFG.enabled,
+      // v2.16: phone signup removed (King's decision); email only.
+      phoneSignup: false,
+      phoneCode: false,
+    });
+  }
+
   // --- auth endpoints (rate limited) ---
   if (route === 'POST /api/register' || route === 'POST /api/login' ||
-      route === 'POST /api/verify-email' || route === 'POST /api/resend-code') {
+      route === 'POST /api/verify-email' || route === 'POST /api/verify-code' ||
+      route === 'POST /api/resend-code') {
     const ip = clientIp(req);
     if (rateLimited(`auth:${ip}`, AUTH_RATE_LIMIT, 15 * 60 * 1000)) {
       return fail(res, 429, 'Too many attempts, try again later');
@@ -562,16 +622,18 @@ async function handle(req, res) {
     const email = normEmail(body.email);
     const password = typeof body.password === 'string' ? body.password : '';
 
-    if (route === 'POST /api/verify-email') {
+    if (route === 'POST /api/verify-email' || route === 'POST /api/verify-code') {
       const code = String(body.code ?? '').replace(/\D/g, '');
-      const user = findUser(email);
+      const identifier = body.identifier || body.phone || body.email || '';
+      const user = findByIdentifier(identifier);
       const invalid = () => sendJson(res, 400, {
         error: 'Invalid or expired code',
         errorCode: 'INVALID_CODE',
         messageFa: 'کد تأیید نادرست یا منقضی شده است. کد جدید درخواست کنید.',
-        needsVerification: true, email,
+        needsVerification: true, email: user ? user.email : email,
+        phone: user ? (user.phone || null) : null,
       });
-      if (!EMAIL_CFG.enabled || !user || user.emailVerified !== false ||
+      if (!user || !needsCode(user) ||
           !user.verification || code.length !== 6) return invalid();
       if (user.verification.expiresAt < Date.now() ||
           user.verification.attempts >= EMAIL_CODE_MAX_ATTEMPTS) {
@@ -588,6 +650,7 @@ async function handle(req, res) {
         return invalid();
       }
       user.emailVerified = true;
+      if (user.phone) user.phoneVerified = true;
       user.verification = null;
       user.lastSeen = Date.now();
       const token = await issueToken(user); // also persists the verified flag
@@ -599,16 +662,22 @@ async function handle(req, res) {
       // cooldown silently suppresses extra sends.
       const generic = () => sendJson(res, 200, {
         ok: true,
-        message: 'If this email has an unverified account, a new code has been sent.',
-        messageFa: 'اگر برای این ایمیل حسابی تأییدنشده وجود داشته باشد، کد جدید فرستاده شد.',
+        message: 'If this account is unverified, a new code has been sent.',
+        messageFa: 'اگر این حساب تأییدنشده باشد، کد جدید فرستاده شد.',
       });
-      if (!EMAIL_CFG.enabled) return generic();
-      if (rateLimited(`resend:${email}`, 5, 15 * 60 * 1000)) return generic();
-      const user = findUser(email);
-      if (!user || user.emailVerified !== false) return generic();
+      const identifier = body.identifier || body.phone || body.email || '';
+      const user = findByIdentifier(identifier);
+      if (!user || !needsCode(user)) return generic();
+      const channel = (user.verification && user.verification.channel) ||
+        (user.phone && String(user.email).endsWith('@phone.splus')
+          ? 'phone' : 'email');
+      if (channel === 'phone' ? !SMS_CFG.enabled : !EMAIL_CFG.enabled) {
+        return generic();
+      }
+      if (rateLimited(`resend:${user.email}`, 5, 15 * 60 * 1000)) return generic();
       const last = user.verification ? user.verification.lastSentAt : 0;
       if (Date.now() - last < EMAIL_RESEND_COOLDOWN_MS) return generic();
-      const code = newVerificationCode(user);
+      const code = newVerificationCode(user, channel);
       await store.save();
       await sendCode(user, code);
       return generic();
@@ -616,61 +685,119 @@ async function handle(req, res) {
 
     if (route === 'POST /api/register') {
       const province = typeof body.province === 'string' ? body.province.trim() : '';
-      let displayName = emailPrefix(email);
+      const method = body.method === 'phone' || (!body.email && body.phone)
+        ? 'phone' : 'email';
+      const phone = method === 'phone' ? normPhone(body.phone || '') : '';
+      const regEmail = method === 'phone' ? phoneInternalEmail(phone) : email;
+      let displayName = method === 'phone' ? phone : emailPrefix(email);
       if (body.displayName !== undefined) {
         const dn = cleanStr(body.displayName);
         if (dn === null || dn.length > 64) return fail(res, 400, 'Invalid displayName');
         if (dn) displayName = dn;
       }
-      if (!EMAIL_RE.test(email) || email.length > 254) return fail(res, 400, 'Invalid email');
+      if (method === 'phone') {
+        // v2.16: phone signup disabled; existing accounts can still log in.
+        return sendJson(res, 400, {
+          error: 'Phone signup is disabled; create an account with email',
+          errorCode: 'PHONE_SIGNUP_DISABLED',
+          messageFa: 'ساخت حساب با شماره حذف شده است؛ با ایمیل حساب بساز، کد تأیید به ایمیل می‌آید.',
+        });
+      } else if (!EMAIL_RE.test(email) || email.length > 254) {
+        return fail(res, 400, 'Invalid email');
+      }
       if (password.length < 8 || password.length > 128) return fail(res, 400, 'Password must be at least 8 characters');
       if (!province || province.length > 64) return fail(res, 400, 'Province is required');
-      if (findUser(email)) return fail(res, 409, 'Email already registered');
+      const taken = () => method === 'phone'
+        ? Boolean(findUserByPhone(phone) || findUser(regEmail))
+        : Boolean(findUser(email));
+      if (taken()) return sendJson(res, 409, {
+        error: method === 'phone' ? 'Phone already registered' : 'Email already registered',
+        errorCode: 'ALREADY_REGISTERED',
+        messageFa: method === 'phone'
+          ? 'این شماره قبلاً ثبت شده است؛ وارد شو.'
+          : 'این ایمیل قبلاً ثبت شده است؛ وارد شو.',
+      });
       const passwordHash = await hashPassword(password);
       // Re-check after the await: two concurrent registrations with the
-      // same email must not both create accounts.
-      if (findUser(email)) return fail(res, 409, 'Email already registered');
+      // same identifier must not both create accounts.
+      if (taken()) return fail(res, 409, 'Already registered');
       const user = {
         id: crypto.randomUUID(), splusId: newSplusId(),
-        email, province, displayName,
+        email: regEmail, phone: phone || null,
+        phoneVerified: method !== 'phone',
+        province, displayName,
         online: false, lastSeen: Date.now(),
         passwordHash, createdAt: Date.now(),
         avatarBase64: null, avatarMime: null, avatarUpdatedAt: null,
-        emailVerified: !EMAIL_CFG.enabled, verification: null,
+        emailVerified: method === 'phone' ? true : !EMAIL_CFG.enabled,
+        verification: null,
       };
       store.data.users.push(user);
-      if (EMAIL_CFG.enabled) {
-        const code = newVerificationCode(user);
+      if (method === 'phone' || EMAIL_CFG.enabled) {
+        const code = newVerificationCode(user, method);
         await store.save();
-        const emailSent = await sendCode(user, code);
+        const sent = await sendCode(user, code);
         return sendJson(res, 201, {
-          needsVerification: true, email, emailSent,
-          messageFa: 'کد تأیید به ایمیل شما فرستاده شد. آن را وارد کنید تا حساب فعال شود.',
+          needsVerification: true, method,
+          email: regEmail, phone: phone || null,
+          emailSent: method === 'email' ? sent : undefined,
+          smsSent: method === 'phone' ? sent : undefined,
+          codeSent: sent,
+          messageFa: method === 'phone'
+            ? 'کد تأیید به شماره شما پیامک شد. آن را وارد کنید تا حساب فعال شود.'
+            : 'کد تأیید به ایمیل شما فرستاده شد. آن را وارد کنید تا حساب فعال شود.',
         });
       }
       const token = await issueToken(user);
       return sendJson(res, 201, { token, user: publicUser(user) });
     }
 
-    // login
+    // login: identifier may be an email or a phone number (+93...).
+    const identifier = body.identifier || body.phone || body.email || '';
+    const loginUser = findByIdentifier(identifier);
+    const lockKey = loginUser ? loginUser.email
+      : String(identifier).trim().toLowerCase();
     if (password.length > 128) return fail(res, 401, 'Invalid email or password');
-    if (loginLocked(email)) return fail(res, 429, 'Too many failed attempts, try again later');
-    const user = findUser(email);
+    if (loginLocked(lockKey)) return fail(res, 429, 'Too many failed attempts, try again later');
+    const user = loginUser;
     // Verify against a dummy hash when user is absent to avoid timing leaks.
     const ok = user
       ? await verifyPassword(password, user.passwordHash)
       : await verifyPassword(password, `${'00'.repeat(16)}:${'00'.repeat(64)}`);
     if (!user || !ok) {
-      recordLoginFailure(email);
-      return fail(res, 401, 'Invalid email or password');
+      recordLoginFailure(lockKey);
+      return sendJson(res, 401, {
+        error: 'Invalid email or password', errorCode: 'INVALID_CREDENTIALS',
+        messageFa: 'ایمیل/شماره یا رمز عبور درست نیست.',
+      });
     }
-    loginFailures.delete(email);
+    loginFailures.delete(lockKey);
     if (!isVerified(user)) {
+      // Make sure a usable code is on its way: send a fresh one when
+      // there is none, it expired/was exhausted, or the resend cooldown
+      // has passed. Within the cooldown the previous code stays valid.
+      const channel = user.phone &&
+        String(user.email).endsWith('@phone.splus') ? 'phone' : 'email';
+      let codeSent = false;
+      const v = user.verification;
+      const usable = v && v.expiresAt >= Date.now() &&
+        v.attempts < EMAIL_CODE_MAX_ATTEMPTS;
+      if (!usable || Date.now() - v.lastSentAt >= EMAIL_RESEND_COOLDOWN_MS) {
+        const code = newVerificationCode(user, channel);
+        await store.save();
+        codeSent = await sendCode(user, code);
+      }
       return sendJson(res, 403, {
-        error: 'Email not verified',
-        errorCode: 'EMAIL_NOT_VERIFIED',
-        messageFa: 'ایمیل شما هنوز تأیید نشده است. کد تأیید را وارد کنید یا کد جدید درخواست کنید.',
-        needsVerification: true, email,
+        error: channel === 'phone' ? 'Phone not verified' : 'Email not verified',
+        errorCode: channel === 'phone' ? 'PHONE_NOT_VERIFIED' : 'EMAIL_NOT_VERIFIED',
+        messageFa: channel === 'phone'
+          ? 'شماره شما هنوز تأیید نشده است. کد پیامک‌شده را وارد کنید یا کد جدید درخواست کنید.'
+          : 'ایمیل شما هنوز تأیید نشده است. کد تأیید را وارد کنید یا کد جدید درخواست کنید.',
+        needsVerification: true, method: channel,
+        email: user.email, phone: user.phone || null,
+        emailSent: channel === 'email' ? codeSent : undefined,
+        smsSent: channel === 'phone' ? codeSent : undefined,
+        codeSent,
       });
     }
     user.lastSeen = Date.now(); // persisted by issueToken's save
@@ -691,10 +818,15 @@ async function handle(req, res) {
     });
   }
   if (me && !isVerified(me)) {
+    const channel = me.phone &&
+      String(me.email).endsWith('@phone.splus') ? 'phone' : 'email';
     return sendJson(res, 403, {
-      error: 'Email not verified', errorCode: 'EMAIL_NOT_VERIFIED',
-      messageFa: 'ایمیل شما هنوز تأیید نشده است.',
-      needsVerification: true, email: me.email,
+      error: channel === 'phone' ? 'Phone not verified' : 'Email not verified',
+      errorCode: channel === 'phone' ? 'PHONE_NOT_VERIFIED' : 'EMAIL_NOT_VERIFIED',
+      messageFa: channel === 'phone'
+        ? 'شماره شما هنوز تأیید نشده است.' : 'ایمیل شما هنوز تأیید نشده است.',
+      needsVerification: true, method: channel,
+      email: me.email, phone: me.phone || null,
     });
   }
   if (me) touchLastSeen(me); // presence: any authed request counts as seen
@@ -787,7 +919,10 @@ async function handle(req, res) {
       const users = store.data.users
         .filter((u) => u.email !== me.email && isVerified(u) && !isBlocked(me.email, u.email))
         .filter((u) =>
-          u.email.toLowerCase().includes(needle) ||
+          (!String(u.email).endsWith('@phone.splus') &&
+            u.email.toLowerCase().includes(needle)) ||
+          (u.phone && (u.phone.includes(needle.replace(/[\s\-()]/g, '')) ||
+            u.phone.replace(/\D/g, '') === needle.replace(/\D/g, ''))) ||
           (u.displayName || '').toLowerCase().includes(needle) ||
           (u.splusId || '') === needle.replace(/\D/g, ''))
         .sort((a, b) => {
@@ -801,10 +936,11 @@ async function handle(req, res) {
         .map((u) => { const p = publicUser(u); delete p.lastSeen; return p; });
       return sendJson(res, 200, { users });
     }
-    // Backward compat: exact-email lookup returning {user}.
+    // Backward compat: exact-email (or exact-phone) lookup returning {user}.
     const email = normEmail(url.searchParams.get('email') || '');
-    if (!email) return fail(res, 400, 'q or email query parameter is required');
-    const user = findUser(email);
+    const phoneQ = normPhone(url.searchParams.get('phone') || '');
+    if (!email && !phoneQ) return fail(res, 400, 'q or email query parameter is required');
+    const user = phoneQ ? findUserByPhone(phoneQ) : findUser(email);
     if (!user || !isVerified(user)) return fail(res, 404, 'User not found');
     return sendJson(res, 200, { user: publicUser(user) });
   }
