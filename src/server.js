@@ -12,6 +12,9 @@
  * email verification: RESEND_API_KEY + EMAIL_FROM, or SMTP_HOST/PORT/USER/
  * PASS + EMAIL_FROM (see src/email.js; without a provider, verification is
  * disabled and signup works exactly as before).
+ * Arabzada AI: AI_API_KEY (+ AI_BASE_URL OpenAI-compatible, AI_MODEL) for a
+ * free-tier key (e.g. Groq); without a key it uses the free keyless
+ * Pollinations Classic API (strict shared rate limit, best effort).
  */
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -64,6 +67,7 @@ const cleanStr = (v) => (typeof v === 'string' ? v.trim() : null);
 function publicUser(u) {
   return {
     id: u.id,
+    splusId: u.splusId || null,
     email: u.email,
     province: u.province,
     displayName: u.displayName || emailPrefix(u.email),
@@ -74,6 +78,41 @@ function publicUser(u) {
 }
 const findUser = (email) => store.data.users.find((u) => u.email === email);
 const findGroup = (id) => store.data.groups.find((g) => g.id === id);
+/* v2.8: every account gets a unique 8-digit numeric S+ ID (username).
+ * Existing accounts are assigned one on first request after deploy. */
+const SPLUS_ID_RE = /^[1-9][0-9]{7}$/;
+function newSplusId() {
+  const taken = new Set(store.data.users.map((u) => u.splusId).filter(Boolean));
+  for (let i = 0; i < 1000; i++) {
+    const id = String(crypto.randomInt(10000000, 100000000));
+    if (!taken.has(id)) return id;
+  }
+  throw new Error('could not allocate S+ ID');
+}
+let splusIdsReady = false;
+async function ensureSplusIds() {
+  if (splusIdsReady) return;
+  splusIdsReady = true;
+  let changed = false;
+  const seen = new Set();
+  for (const u of store.data.users) {
+    if (!SPLUS_ID_RE.test(u.splusId || '') || seen.has(u.splusId)) {
+      u.splusId = newSplusId(); changed = true;
+    }
+    seen.add(u.splusId);
+  }
+  if (changed) await store.save();
+}
+const findUserBySplusId = (id) =>
+  store.data.users.find((u) => u.splusId === id);
+/* QR payloads: "SPLUS:12345678", "splus://add/12345678", a bare ID, or any
+ * text/URL containing the SPLUS marker. Returns the 8-digit ID or null. */
+function parseSplusQr(raw) {
+  const t = String(raw || '').trim();
+  if (SPLUS_ID_RE.test(t)) return t;
+  const m = /SPLUS\D{0,12}([1-9][0-9]{7})/i.exec(t);
+  return m ? m[1] : null;
+}
 const safeDecode = (v) => { try { return decodeURIComponent(v); } catch { return v; } };
 const tokenHash = (t) => crypto.createHash('sha256').update(t).digest('hex');
 
@@ -497,6 +536,7 @@ function parseMedia(kind, body) {
 
 async function handle(req, res) {
   await storeReady; // no-op after boot; rejects -> 500 if remote load failed
+  await ensureSplusIds();
   const url = new URL(req.url, 'http://localhost');
   const route = `${req.method} ${url.pathname}`;
 
@@ -584,7 +624,8 @@ async function handle(req, res) {
       // same email must not both create accounts.
       if (findUser(email)) return fail(res, 409, 'Email already registered');
       const user = {
-        id: crypto.randomUUID(), email, province, displayName,
+        id: crypto.randomUUID(), splusId: newSplusId(),
+        email, province, displayName,
         online: false, lastSeen: Date.now(),
         passwordHash, createdAt: Date.now(),
         emailVerified: !EMAIL_CFG.enabled, verification: null,
@@ -697,7 +738,8 @@ async function handle(req, res) {
         .filter((u) => u.email !== me.email && isVerified(u) && !isBlocked(me.email, u.email))
         .filter((u) =>
           u.email.toLowerCase().includes(needle) ||
-          (u.displayName || '').toLowerCase().includes(needle))
+          (u.displayName || '').toLowerCase().includes(needle) ||
+          (u.splusId || '') === needle.replace(/\D/g, ''))
         .sort((a, b) => {
           const rank = (u) =>
             u.email === needle ? 0
@@ -715,6 +757,105 @@ async function handle(req, res) {
     const user = findUser(email);
     if (!user || !isVerified(user)) return fail(res, 404, 'User not found');
     return sendJson(res, 200, { user: publicUser(user) });
+  }
+
+  if (route === 'GET /api/users/by-id') {
+    if (rateLimited(`byid:${me.email}`, 60, 60 * 1000)) {
+      return fail(res, 429, 'Too many searches, slow down');
+    }
+    const id = parseSplusQr(url.searchParams.get('qr') ||
+      url.searchParams.get('id') || '');
+    if (!id) return sendJson(res, 400, {
+      error: 'Invalid S+ ID', errorCode: 'INVALID_SPLUS_ID',
+      messageFa: 'آیدی S+ باید ۸ رقم باشد.',
+    });
+    const user = findUserBySplusId(id);
+    if (!user || !isVerified(user) || isBlocked(me.email, user.email)) {
+      return sendJson(res, 404, {
+        error: 'User not found', errorCode: 'USER_NOT_FOUND',
+        messageFa: 'کاربری با این آیدی پیدا نشد.',
+      });
+    }
+    const p = publicUser(user); delete p.lastSeen;
+    return sendJson(res, 200, { user: p });
+  }
+
+  /* Arabzada AI assistant. Real model only: free-tier key if configured
+   * (AI_API_KEY, OpenAI-compatible), else keyless Pollinations Classic.
+   * Never canned answers; provider failure returns a Persian error. */
+  if (route === 'POST /api/ai/chat') {
+    if (rateLimited(`ai:${me.email}`, 30, 60 * 60 * 1000)) {
+      return sendJson(res, 429, {
+        error: 'AI rate limit', errorCode: 'AI_RATE_LIMIT',
+        messageFa: 'Arabzada فعلاً شلوغ است؛ کمی بعد دوباره بپرس.',
+      });
+    }
+    const body = await readBody(req);
+    const message = cleanStr(body.message);
+    if (!message || message.length > 2000) {
+      return fail(res, 400, 'message is required (max 2000 chars)');
+    }
+    const history = Array.isArray(body.history) ? body.history.slice(-8)
+      .filter((h) => h && (h.role === 'user' || h.role === 'assistant') &&
+        typeof h.content === 'string' && h.content.length <= 2000)
+      .map((h) => ({ role: h.role, content: h.content })) : [];
+    const system = 'تو Arabzada هستی، دستیار هوشمند داخل اپلیکیشن پیام‌رسان S+ '
+      + 'برای مردم افغانستان. همیشه به فارسی ساده و دوستانه جواب بده، '
+      + 'مگر اینکه کاربر به زبان دیگری بنویسد. جواب‌ها کوتاه و مفید باشد. '
+      + 'اگر چیزی را نمی‌دانی صادقانه بگو.';
+    try {
+      let reply = ''; let provider = '';
+      if (process.env.AI_MOCK === '1') { // tests only
+        reply = 'پاسخ آزمایشی Arabzada: ' + message; provider = 'mock';
+      } else if (process.env.AI_API_KEY) {
+        provider = 'keyed';
+        const base = (process.env.AI_BASE_URL ||
+          'https://api.groq.com/openai/v1').replace(/\/$/, '');
+        const r = await fetch(base + '/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json',
+            Authorization: `Bearer ${process.env.AI_API_KEY}` },
+          body: JSON.stringify({
+            model: process.env.AI_MODEL || 'openai/gpt-oss-20b',
+            messages: [{ role: 'system', content: system },
+              ...history, { role: 'user', content: message }],
+            max_tokens: 700,
+          }),
+          signal: AbortSignal.timeout(45000),
+        });
+        if (!r.ok) throw new Error('ai provider ' + r.status);
+        const j = await r.json();
+        reply = j.choices?.[0]?.message?.content?.trim() || '';
+      } else {
+        provider = 'pollinations-free';
+        const convo = history.map((h) =>
+          (h.role === 'user' ? 'کاربر: ' : 'Arabzada: ') + h.content)
+          .join('\n');
+        const prompt = (convo ? convo + '\n' : '') + 'کاربر: ' + message;
+        const u = 'https://text.pollinations.ai/' +
+          encodeURIComponent(prompt) + '?system=' +
+          encodeURIComponent(system);
+        const r = await fetch(u, { signal: AbortSignal.timeout(60000) });
+        if (r.status === 402 || r.status === 429) {
+          return sendJson(res, 429, {
+            error: 'AI free limit', errorCode: 'AI_RATE_LIMIT',
+            messageFa: 'سهمیه رایگان Arabzada فعلاً تمام شده است؛ '
+              + 'چند دقیقه بعد دوباره بپرس.',
+          });
+        }
+        if (!r.ok) throw new Error('ai provider ' + r.status);
+        reply = (await r.text()).trim();
+      }
+      if (!reply) throw new Error('empty ai reply');
+      return sendJson(res, 200, { reply: reply.slice(0, 8000), provider });
+    } catch (err) {
+      console.error('[ai] ' + err.message);
+      return sendJson(res, 502, {
+        error: 'AI unavailable', errorCode: 'AI_UNAVAILABLE',
+        messageFa: 'Arabzada فعلاً جواب نمی‌دهد؛ اینترنت یا سرویس هوش مصنوعی '
+          + 'مشکل دارد. کمی بعد دوباره بپرس.',
+      });
+    }
   }
 
   if (route === 'GET /api/ice') {
