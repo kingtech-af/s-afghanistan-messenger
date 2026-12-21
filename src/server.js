@@ -9,9 +9,11 @@
  * TOKEN_TTL_DAYS (default 30). Optional: HOST, AUTH_RATE_LIMIT (per 15 min/IP),
  * UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (+ UPSTASH_REDIS_KEY),
  * TURN_URL / TURN_USERNAME / TURN_CREDENTIAL (served by GET /api/ice),
- * email verification: BREVO_API_KEY + EMAIL_FROM (HTTPS API; preferred —
- * Render free tier blocks outbound SMTP), or RESEND_API_KEY + EMAIL_FROM,
- * or SMTP_HOST/PORT/USER/PASS + EMAIL_FROM as fallback (see src/email.js;
+ * email verification: EMAIL_WEBHOOK_URL + EMAIL_WEBHOOK_SECRET (POSTs
+ * JSON {to,subject,text,secret}; first priority), or BREVO_API_KEY +
+ * EMAIL_FROM (HTTPS API; Render free tier blocks outbound SMTP), or
+ * RESEND_API_KEY + EMAIL_FROM, or SMTP_HOST/PORT/USER/PASS + EMAIL_FROM
+ * as fallback (see src/email.js;
  * without a provider, verification is disabled and signup works as before).
  * Phone signup (v2.15): SMS code via Twilio/Vonage/webhook env (src/sms.js);
  * without an SMS provider, phone signup returns 503 SMS_NOT_CONFIGURED.
@@ -53,6 +55,13 @@ const EMAIL_CODE_TTL_MS = Math.max(0.001, parseFloat(process.env.EMAIL_CODE_TTL_
 const EMAIL_CODE_MAX_ATTEMPTS = 5;
 const EMAIL_RESEND_COOLDOWN_MS =
   Math.max(0, parseFloat(process.env.EMAIL_RESEND_COOLDOWN_SEC || '60') || 0) * 1000;
+/* v2.18: never let a slow/blocked mail provider (SMTP timeout on Render
+ * free tier) hold register/resend/login responses hostage — the app showed
+ * "connection to server failed" while the account/code were already saved.
+ * Sending continues in the background; the response reports true/false if
+ * the provider answered within this grace window, else 'pending'. */
+const CODE_SEND_GRACE_MS =
+  Math.max(0, parseInt(process.env.CODE_SEND_GRACE_MS || '2500', 10) || 0);
 if (EMAIL_CFG.enabled) {
   console.log(`[email] verification enabled via ${EMAIL_CFG.provider}`);
 } else if (EMAIL_CFG.provider) {
@@ -184,6 +193,18 @@ async function sendCode(user, code) {
     console.error(`[${channel}] verification send failed via ${channel === 'email' ? EMAIL_CFG.provider : channel}: ${err.message}`);
     return false;
   }
+}
+/* Start sending now, but only wait CODE_SEND_GRACE_MS for the result.
+ * Returns true (sent), false (provider failed fast), or 'pending'
+ * (still sending in the background — honest, not a false "sent"). */
+async function queueCodeSend(user, code) {
+  const sending = sendCode(user, code);
+  sending.catch(() => {}); // sendCode already logs; never unhandled
+  if (CODE_SEND_GRACE_MS <= 0) return 'pending';
+  let timer;
+  const grace = new Promise((r) => { timer = setTimeout(() => r('pending'), CODE_SEND_GRACE_MS); });
+  try { return await Promise.race([sending, grace]); }
+  finally { clearTimeout(timer); }
 }
 /* An account is usable when its signup channel is verified. Legacy/email
  * accounts keep the old rule; phone accounts need phoneVerified. */
@@ -662,9 +683,9 @@ async function handle(req, res) {
       // Always the same generic response: no account enumeration, and the
       // cooldown silently suppresses extra sends.
       const generic = () => sendJson(res, 200, {
-        ok: true,
-        message: 'If this account is unverified, a new code has been sent.',
-        messageFa: 'اگر این حساب تأییدنشده باشد، کد جدید فرستاده شد.',
+        ok: true, codeSent: 'pending', emailSent: 'pending',
+        message: 'If this account is unverified, a code is on its way.',
+        messageFa: 'اگر این حساب تأییدنشده باشد، کد در راه است؛ ایمیل را بررسی کن.',
       });
       const identifier = body.identifier || body.phone || body.email || '';
       const user = findByIdentifier(identifier);
@@ -680,9 +701,11 @@ async function handle(req, res) {
       if (Date.now() - last < EMAIL_RESEND_COOLDOWN_MS) return generic();
       const code = newVerificationCode(user, channel);
       await store.save();
-      const sent = await sendCode(user, code);
+      const sent = await queueCodeSend(user, code);
       return sendJson(res, 200, { ok: true, codeSent: sent, emailSent: sent,
-        messageFa: sent ? 'کد جدید فرستاده شد.' : 'ارسال کد ممکن نشد؛ کمی بعد دوباره کوشش کن.' });
+        messageFa: sent === true ? 'کد جدید فرستاده شد.'
+          : sent === 'pending' ? 'کد در حال فرستاده‌شدن است؛ ایمیل را بررسی کن.'
+          : 'ارسال کد ممکن نشد؛ کمی بعد دوباره کوشش کن.' });
     }
 
     if (route === 'POST /api/register') {
@@ -720,11 +743,11 @@ async function handle(req, res) {
         const v = existing.verification;
         const usable = v && v.expiresAt >= Date.now() &&
           v.attempts < EMAIL_CODE_MAX_ATTEMPTS;
-        let sent = false;
+        let sent = 'pending'; // usable code already on its way (cooldown)
         if (!usable || Date.now() - v.lastSentAt >= EMAIL_RESEND_COOLDOWN_MS) {
           const code = newVerificationCode(existing, 'email');
           await store.save();
-          sent = await sendCode(existing, code);
+          sent = await queueCodeSend(existing, code);
         }
         return sendJson(res, 200, {
           needsVerification: true, method: 'email', email,
@@ -758,16 +781,18 @@ async function handle(req, res) {
       if (method === 'phone' || EMAIL_CFG.enabled) {
         const code = newVerificationCode(user, method);
         await store.save();
-        const sent = await sendCode(user, code);
+        const sent = await queueCodeSend(user, code);
         return sendJson(res, 201, {
           needsVerification: true, method,
           email: regEmail, phone: phone || null,
           emailSent: method === 'email' ? sent : undefined,
           smsSent: method === 'phone' ? sent : undefined,
           codeSent: sent,
-          messageFa: method === 'phone'
-            ? 'کد تأیید به شماره شما پیامک شد. آن را وارد کنید تا حساب فعال شود.'
-            : 'کد تأیید به ایمیل شما فرستاده شد. آن را وارد کنید تا حساب فعال شود.',
+          messageFa: sent === 'pending'
+            ? 'کد تأیید در حال فرستاده‌شدن است؛ ایمیل را بررسی کن.'
+            : sent
+              ? 'کد تأیید فرستاده شد؛ آن را وارد کن تا حساب فعال شود.'
+              : 'ارسال کد ممکن نشد؛ «ارسال دوباره کد» را بزن.',
         });
       }
       const token = await issueToken(user);
@@ -800,14 +825,14 @@ async function handle(req, res) {
       // has passed. Within the cooldown the previous code stays valid.
       const channel = user.phone &&
         String(user.email).endsWith('@phone.splus') ? 'phone' : 'email';
-      let codeSent = false;
+      let codeSent = 'pending'; // usable code already on its way (cooldown)
       const v = user.verification;
       const usable = v && v.expiresAt >= Date.now() &&
         v.attempts < EMAIL_CODE_MAX_ATTEMPTS;
       if (!usable || Date.now() - v.lastSentAt >= EMAIL_RESEND_COOLDOWN_MS) {
         const code = newVerificationCode(user, channel);
         await store.save();
-        codeSent = await sendCode(user, code);
+        codeSent = await queueCodeSend(user, code);
       }
       return sendJson(res, 403, {
         error: channel === 'phone' ? 'Phone not verified' : 'Email not verified',

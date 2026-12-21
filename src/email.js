@@ -2,17 +2,22 @@
 /**
  * Verification-email sending, zero npm dependencies.
  *
- * Providers (first configured wins; HTTPS providers fall back to SMTP
- * when SMTP is also configured):
- *  1. Brevo HTTPS API — set BREVO_API_KEY + EMAIL_FROM (a sender
+ * Providers (first configured wins; on failure the next configured
+ * provider is tried, in this order):
+ *  1. Generic webhook — set EMAIL_WEBHOOK_URL + EMAIL_WEBHOOK_SECRET.
+ *     POSTs JSON {to, subject, text, secret} to the URL; the receiver
+ *     (e.g. an automation/mail relay) delivers the actual email and
+ *     must reject requests whose secret does not match. Use HTTPS so
+ *     the secret and code are encrypted in transit.
+ *  2. Brevo HTTPS API — set BREVO_API_KEY + EMAIL_FROM (a sender
  *     verified in Brevo). Preferred on Render's free tier, which
  *     blocks outbound SMTP ports (25/465/587) but allows HTTPS.
- *  2. Resend HTTPS API — set RESEND_API_KEY (+ EMAIL_FROM).
+ *  3. Resend HTTPS API — set RESEND_API_KEY (+ EMAIL_FROM).
  *     Free tier (Dec 2026): 3,000 emails/month, max 100/day.
  *     Without a verified domain, Resend only delivers from
  *     onboarding@resend.dev to the account owner's own address, so a
  *     public launch needs a verified sending domain (see README).
- *  3. SMTP — set SMTP_HOST + SMTP_USER + SMTP_PASS (+ SMTP_PORT,
+ *  4. SMTP — set SMTP_HOST + SMTP_USER + SMTP_PASS (+ SMTP_PORT,
  *     EMAIL_FROM). Works with a Gmail App Password (smtp.gmail.com,
  *     port 465 implicit TLS or 587 STARTTLS; ~500 recipients/day on a
  *     free Gmail account). Hand-rolled minimal SMTP client over
@@ -28,6 +33,17 @@ const tls = require('node:tls');
 
 const cleanEnv = (v) => String(v || '').trim().replace(/^["']|["']$/g, '').trim();
 function emailConfig(env = process.env) {
+  const webhookUrl = cleanEnv(env.EMAIL_WEBHOOK_URL);
+  const webhookSecret = cleanEnv(env.EMAIL_WEBHOOK_SECRET);
+  // Both halves required, and the URL must be a real http(s) URL —
+  // a half-set webhook must not shadow a working Brevo/SMTP setup.
+  let webhookConfigured = false;
+  if (webhookUrl && webhookSecret) {
+    try {
+      const u = new URL(webhookUrl);
+      webhookConfigured = u.protocol === 'https:' || u.protocol === 'http:';
+    } catch { webhookConfigured = false; }
+  }
   const brevoKey = cleanEnv(env.BREVO_API_KEY);
   const resendKey = cleanEnv(env.RESEND_API_KEY);
   const smtpHost = cleanEnv(env.SMTP_HOST);
@@ -36,13 +52,17 @@ function emailConfig(env = process.env) {
   const from = cleanEnv(env.EMAIL_FROM);
   const smtpConfigured = Boolean(smtpHost && smtpUser && smtpPass);
   let provider = null;
-  if (brevoKey) provider = 'brevo';
+  if (webhookConfigured) provider = 'webhook';
+  else if (brevoKey) provider = 'brevo';
   else if (resendKey) provider = 'resend';
   else if (smtpConfigured) provider = 'smtp';
   const forcedOff = /^(off|0|false|no)$/i.test((env.EMAIL_VERIFICATION || '').trim());
   return {
     provider,
     enabled: Boolean(provider) && !forcedOff,
+    webhookConfigured,
+    webhookUrl,
+    webhookSecret,
     brevoKey,
     brevoUrl: (env.BREVO_API_URL || 'https://api.brevo.com/v3/smtp/email').trim(),
     resendKey,
@@ -79,6 +99,26 @@ function verificationMessage(code, ttlMinutes) {
   };
 }
 
+async function sendViaWebhook(cfg, to, code, ttlMinutes, fetchImpl) {
+  const msg = verificationMessage(code, ttlMinutes);
+  const doFetch = fetchImpl || globalThis.fetch;
+  const res = await doFetch(cfg.webhookUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      to, subject: msg.subject, text: msg.text, secret: cfg.webhookSecret,
+    }),
+    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+      ? AbortSignal.timeout(10000)
+      : undefined,
+  });
+  if (!res.ok) {
+    // Never include the response body, code, or secret in errors/logs —
+    // a misbehaving receiver could echo them back.
+    throw new Error(`Webhook send failed: HTTP ${res.status}`);
+  }
+}
+
 async function sendViaBrevo(cfg, to, code, ttlMinutes, fetchImpl) {
   const msg = verificationMessage(code, ttlMinutes);
   const sender = parseFrom(cfg.from);
@@ -100,7 +140,7 @@ async function sendViaBrevo(cfg, to, code, ttlMinutes, fetchImpl) {
       textContent: msg.text,
     }),
     signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
-      ? AbortSignal.timeout(15000)
+      ? AbortSignal.timeout(10000)
       : undefined,
   });
   if (!res.ok) {
@@ -126,7 +166,7 @@ async function sendViaResend(cfg, to, code, ttlMinutes, fetchImpl) {
     },
     body: JSON.stringify({ from: cfg.from, to: [to], subject: msg.subject, text: msg.text }),
     signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
-      ? AbortSignal.timeout(15000)
+      ? AbortSignal.timeout(10000)
       : undefined,
   });
   if (!res.ok) {
@@ -216,7 +256,7 @@ function smtpSend(cfg, to, code, ttlMinutes) {
     socket = implicitTls
       ? tls.connect(cfg.smtpPort, cfg.smtpHost, { servername: cfg.smtpHost })
       : net.connect(cfg.smtpPort, cfg.smtpHost);
-    socket.setTimeout(15000, () => fail(new Error('SMTP timeout')));
+    socket.setTimeout(10000, () => fail(new Error('SMTP timeout')));
     socket.on('error', fail);
     socket.on('data', onData);
   });
@@ -243,24 +283,55 @@ async function sendViaSmtp(cfg, to, code, ttlMinutes, smtpImpl) {
 async function sendVerificationEmail(to, code, ttlMinutes, opts = {}) {
   const cfg = opts.config || emailConfig(opts.env);
   if (!cfg.enabled) return false;
-  if (cfg.provider === 'smtp') {
-    await sendViaSmtp(cfg, to, code, ttlMinutes, opts.smtpImpl);
-    return true;
+  // Priority: webhook -> Brevo -> Resend -> SMTP. Each configured
+  // provider is tried until one succeeds.
+  const attempts = [];
+  if (cfg.webhookConfigured) {
+    attempts.push(['webhook',
+      () => sendViaWebhook(cfg, to, code, ttlMinutes, opts.fetchImpl)]);
   }
-  try {
-    if (cfg.provider === 'brevo') {
-      await sendViaBrevo(cfg, to, code, ttlMinutes, opts.fetchImpl);
-    } else {
-      await sendViaResend(cfg, to, code, ttlMinutes, opts.fetchImpl);
+  if (cfg.brevoKey) {
+    attempts.push(['brevo',
+      () => sendViaBrevo(cfg, to, code, ttlMinutes, opts.fetchImpl)]);
+  }
+  if (cfg.resendKey) {
+    attempts.push(['resend',
+      () => sendViaResend(cfg, to, code, ttlMinutes, opts.fetchImpl)]);
+  }
+  if (cfg.smtpConfigured) {
+    attempts.push(['smtp',
+      () => sendViaSmtp(cfg, to, code, ttlMinutes, opts.smtpImpl)]);
+  }
+  if (!attempts.length) {
+    throw new Error(`Email provider ${cfg.provider || 'none'} is not configured`);
+  }
+  let lastErr = null;
+  // Overall budget so a hanging provider cannot stall the background
+  // send forever; each attempt gets whatever time remains.
+  const deadline = Date.now() + (opts.timeoutMs || 30000);
+  for (let i = 0; i < attempts.length; i += 1) {
+    const [name, attempt] = attempts[i];
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      let timer;
+      await Promise.race([
+        attempt(),
+        new Promise((_, rej) => {
+          timer = setTimeout(() => rej(new Error(`${name} send timed out`)), remaining);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      return true;
+    } catch (err) {
+      lastErr = err;
+      if (i + 1 < attempts.length) {
+        console.error(
+          `[email] ${name} failed (${err.message}); ` +
+          `falling back to ${attempts[i + 1][0]}`);
+      }
     }
-  } catch (err) {
-    // HTTPS API failed; if SMTP is also configured, fall back to it
-    // (useful off Render free tier, where SMTP ports are blocked).
-    if (!cfg.smtpConfigured) throw err;
-    console.error(`[email] ${cfg.provider} failed (${err.message}); falling back to SMTP`);
-    await sendViaSmtp(cfg, to, code, ttlMinutes, opts.smtpImpl);
   }
-  return true;
+  throw lastErr || new Error('Email send timed out');
 }
 
 module.exports = { emailConfig, sendVerificationEmail, verificationMessage, parseFrom };
