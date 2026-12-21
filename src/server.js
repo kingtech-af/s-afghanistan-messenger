@@ -9,9 +9,10 @@
  * TOKEN_TTL_DAYS (default 30). Optional: HOST, AUTH_RATE_LIMIT (per 15 min/IP),
  * UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (+ UPSTASH_REDIS_KEY),
  * TURN_URL / TURN_USERNAME / TURN_CREDENTIAL (served by GET /api/ice),
- * email verification: RESEND_API_KEY + EMAIL_FROM, or SMTP_HOST/PORT/USER/
- * PASS + EMAIL_FROM (see src/email.js; without a provider, verification is
- * disabled and signup works exactly as before).
+ * email verification: BREVO_API_KEY + EMAIL_FROM (HTTPS API; preferred —
+ * Render free tier blocks outbound SMTP), or RESEND_API_KEY + EMAIL_FROM,
+ * or SMTP_HOST/PORT/USER/PASS + EMAIL_FROM as fallback (see src/email.js;
+ * without a provider, verification is disabled and signup works as before).
  * Phone signup (v2.15): SMS code via Twilio/Vonage/webhook env (src/sms.js);
  * without an SMS provider, phone signup returns 503 SMS_NOT_CONFIGURED.
  * Arabzada AI: AI_API_KEY (+ AI_BASE_URL OpenAI-compatible, AI_MODEL) for a
@@ -180,7 +181,7 @@ async function sendCode(user, code) {
     }
     return true;
   } catch (err) {
-    console.error(`[${channel}] verification send failed via ${channel==='email'?EMAIL_CFG.provider+' '+EMAIL_CFG.smtpHost+':'+EMAIL_CFG.smtpPort:channel}: ${err.message}`);
+    console.error(`[${channel}] verification send failed via ${channel === 'email' ? EMAIL_CFG.provider : channel}: ${err.message}`);
     return false;
   }
 }

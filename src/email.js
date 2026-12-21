@@ -2,19 +2,23 @@
 /**
  * Verification-email sending, zero npm dependencies.
  *
- * Providers (first configured wins):
- *  1. Resend HTTPS API — set RESEND_API_KEY (+ EMAIL_FROM).
+ * Providers (first configured wins; HTTPS providers fall back to SMTP
+ * when SMTP is also configured):
+ *  1. Brevo HTTPS API — set BREVO_API_KEY + EMAIL_FROM (a sender
+ *     verified in Brevo). Preferred on Render's free tier, which
+ *     blocks outbound SMTP ports (25/465/587) but allows HTTPS.
+ *  2. Resend HTTPS API — set RESEND_API_KEY (+ EMAIL_FROM).
  *     Free tier (Dec 2026): 3,000 emails/month, max 100/day.
  *     Without a verified domain, Resend only delivers from
  *     onboarding@resend.dev to the account owner's own address, so a
  *     public launch needs a verified sending domain (see README).
- *  2. SMTP — set SMTP_HOST + SMTP_USER + SMTP_PASS (+ SMTP_PORT,
+ *  3. SMTP — set SMTP_HOST + SMTP_USER + SMTP_PASS (+ SMTP_PORT,
  *     EMAIL_FROM). Works with a Gmail App Password (smtp.gmail.com,
  *     port 465 implicit TLS or 587 STARTTLS; ~500 recipients/day on a
  *     free Gmail account). Hand-rolled minimal SMTP client over
  *     node:tls / node:net — AUTH LOGIN only, one recipient, plain text.
  *
- * If neither provider is configured, email verification is DISABLED and
+ * If no provider is configured, email verification is DISABLED and
  * registration behaves exactly as before (immediate token), so deploying
  * this code before setting up a provider never breaks signup.
  * EMAIL_VERIFICATION=off force-disables even if a provider is set.
@@ -24,26 +28,44 @@ const tls = require('node:tls');
 
 const cleanEnv = (v) => String(v || '').trim().replace(/^["']|["']$/g, '').trim();
 function emailConfig(env = process.env) {
+  const brevoKey = cleanEnv(env.BREVO_API_KEY);
   const resendKey = cleanEnv(env.RESEND_API_KEY);
   const smtpHost = cleanEnv(env.SMTP_HOST);
   const smtpUser = cleanEnv(env.SMTP_USER);
   const smtpPass = cleanEnv(env.SMTP_PASS);
   const from = cleanEnv(env.EMAIL_FROM);
+  const smtpConfigured = Boolean(smtpHost && smtpUser && smtpPass);
   let provider = null;
-  if (resendKey) provider = 'resend';
-  else if (smtpHost && smtpUser && smtpPass) provider = 'smtp';
+  if (brevoKey) provider = 'brevo';
+  else if (resendKey) provider = 'resend';
+  else if (smtpConfigured) provider = 'smtp';
   const forcedOff = /^(off|0|false|no)$/i.test((env.EMAIL_VERIFICATION || '').trim());
   return {
     provider,
     enabled: Boolean(provider) && !forcedOff,
+    brevoKey,
+    brevoUrl: (env.BREVO_API_URL || 'https://api.brevo.com/v3/smtp/email').trim(),
     resendKey,
     resendUrl: (env.RESEND_API_URL || 'https://api.resend.com/emails').trim(),
+    smtpConfigured,
     smtpHost,
     smtpPort: parseInt(env.SMTP_PORT || '465', 10) || 465,
     smtpUser,
     smtpPass,
-    from: from || (provider === 'smtp' ? smtpUser : 'S+ <onboarding@resend.dev>'),
+    // Brevo needs a verified sender: EMAIL_FROM, else reuse the SMTP
+    // login address (the existing Brevo SMTP setup uses the verified
+    // sender as SMTP_USER), so adding only BREVO_API_KEY is enough.
+    from: from || smtpUser ||
+      (provider === 'resend' ? 'S+ <onboarding@resend.dev>' : ''),
   };
+}
+
+/** "S+ <a@b.c>" -> { name: 'S+', email: 'a@b.c' }; "a@b.c" -> { email }. */
+function parseFrom(from) {
+  const m = /^\s*(.*?)\s*<([^>]+)>\s*$/.exec(String(from || ''));
+  if (m) return m[1] ? { name: m[1].replace(/^["']|["']$/g, ''), email: m[2].trim() }
+    : { email: m[2].trim() };
+  return { email: String(from || '').trim() };
 }
 
 function verificationMessage(code, ttlMinutes) {
@@ -55,6 +77,42 @@ function verificationMessage(code, ttlMinutes) {
       `Your S+ email verification code is ${code} (valid for ${ttlMinutes} minutes). ` +
       `If you did not create an account, ignore this email and never share the code.`,
   };
+}
+
+async function sendViaBrevo(cfg, to, code, ttlMinutes, fetchImpl) {
+  const msg = verificationMessage(code, ttlMinutes);
+  const sender = parseFrom(cfg.from);
+  if (!sender.email) {
+    throw new Error('Brevo send failed: EMAIL_FROM (verified sender) is not set');
+  }
+  const doFetch = fetchImpl || globalThis.fetch;
+  const res = await doFetch(cfg.brevoUrl, {
+    method: 'POST',
+    headers: {
+      'api-key': cfg.brevoKey,
+      accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      sender,
+      to: [{ email: to }],
+      subject: msg.subject,
+      textContent: msg.text,
+    }),
+    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+      ? AbortSignal.timeout(15000)
+      : undefined,
+  });
+  if (!res.ok) {
+    // Surface Brevo's error code (e.g. unauthorized, invalid_parameter)
+    // for diagnosis; never include the code or API key in errors/logs.
+    let detail = '';
+    try {
+      const body = await res.json();
+      if (body && body.code) detail = ` (${String(body.code).slice(0, 60)})`;
+    } catch { /* non-JSON error body */ }
+    throw new Error(`Brevo send failed: HTTP ${res.status}${detail}`);
+  }
 }
 
 async function sendViaResend(cfg, to, code, ttlMinutes, fetchImpl) {
@@ -169,22 +227,40 @@ function smtpSend(cfg, to, code, ttlMinutes) {
  * is disabled (no provider). Rejects on provider failure — caller decides
  * how to surface it (account exists; user can resend).
  */
+async function sendViaSmtp(cfg, to, code, ttlMinutes, smtpImpl) {
+  const send = smtpImpl || smtpSend;
+  try { await send(cfg, to, code, ttlMinutes); }
+  catch (err) {
+    // Brevo/Gmail also accept implicit TLS on 465; if 587 STARTTLS is
+    // blocked/rejected by the host, retry once on 465 before giving up.
+    if (cfg.smtpPort === 587) {
+      console.error(`[email] SMTP 587 failed (${err.message}); retrying 465`);
+      await send({ ...cfg, smtpPort: 465 }, to, code, ttlMinutes);
+    } else throw err;
+  }
+}
+
 async function sendVerificationEmail(to, code, ttlMinutes, opts = {}) {
   const cfg = opts.config || emailConfig(opts.env);
   if (!cfg.enabled) return false;
-  if (cfg.provider === 'resend') await sendViaResend(cfg, to, code, ttlMinutes, opts.fetchImpl);
-  else {
-    try { await smtpSend(cfg, to, code, ttlMinutes); }
-    catch (err) {
-      // Brevo/Gmail also accept implicit TLS on 465; if 587 STARTTLS is
-      // blocked/rejected by the host, retry once on 465 before giving up.
-      if (cfg.smtpPort === 587) {
-        console.error(`[email] SMTP 587 failed (${err.message}); retrying 465`);
-        await smtpSend({ ...cfg, smtpPort: 465 }, to, code, ttlMinutes);
-      } else throw err;
+  if (cfg.provider === 'smtp') {
+    await sendViaSmtp(cfg, to, code, ttlMinutes, opts.smtpImpl);
+    return true;
+  }
+  try {
+    if (cfg.provider === 'brevo') {
+      await sendViaBrevo(cfg, to, code, ttlMinutes, opts.fetchImpl);
+    } else {
+      await sendViaResend(cfg, to, code, ttlMinutes, opts.fetchImpl);
     }
+  } catch (err) {
+    // HTTPS API failed; if SMTP is also configured, fall back to it
+    // (useful off Render free tier, where SMTP ports are blocked).
+    if (!cfg.smtpConfigured) throw err;
+    console.error(`[email] ${cfg.provider} failed (${err.message}); falling back to SMTP`);
+    await sendViaSmtp(cfg, to, code, ttlMinutes, opts.smtpImpl);
   }
   return true;
 }
 
-module.exports = { emailConfig, sendVerificationEmail, verificationMessage };
+module.exports = { emailConfig, sendVerificationEmail, verificationMessage, parseFrom };
