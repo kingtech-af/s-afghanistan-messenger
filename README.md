@@ -1,4 +1,6 @@
-# S / پیام‌رسان افغانستان — Backend Server
+# S+ — Backend Server
+
+**Privacy Policy:** https://s-afghanistan-messenger.onrender.com/privacy
 
 Production-ready backend for the Afghanistan-only messaging app **S**:
 email accounts with profiles/presence, text + image + voice messages,
@@ -71,8 +73,58 @@ docker run -p 3000:3000 -v s-data:/data s-messenger
 | `UPSTASH_REDIS_KEY` | `s-messenger:db` | Redis key holding the whole-DB JSON snapshot |
 | `TURN_URL` | — | e.g. `turn:host:3478`; if set, appended to `GET /api/ice` |
 | `TURN_USERNAME` / `TURN_CREDENTIAL` | — | TURN credentials served by `GET /api/ice` (any authed user can read them — use a dedicated, rotatable TURN user) |
+| `EMAIL_WEBHOOK_URL` + `EMAIL_WEBHOOK_SECRET` | — | Enables email verification via a generic webhook (first priority): POSTs JSON `{to,subject,text,secret}` to the URL; the receiver must check `secret` and deliver the email. Use HTTPS |
+| `BREVO_API_KEY` + `EMAIL_FROM` | — | Enables email verification via Brevo HTTPS API (preferred on Render free tier, which blocks outbound SMTP ports; `EMAIL_FROM` must be a Brevo-verified sender) |
+| `RESEND_API_KEY` + `EMAIL_FROM` | — | Enables email verification at signup via Resend HTTPS API (free tier Dec 2026: 3,000/month, max 100/day) |
+| `SMTP_HOST`/`SMTP_PORT`/`SMTP_USER`/`SMTP_PASS` + `EMAIL_FROM` | — | Enables email verification via SMTP instead / as fallback (e.g. Gmail App Password, `smtp.gmail.com:465`, ~500 recipients/day free; blocked on Render free tier) |
+| `EMAIL_VERIFICATION` | auto | `off` force-disables verification; without any provider it is disabled automatically and signup returns a token as before |
+| `EMAIL_CODE_TTL_MIN` / `EMAIL_RESEND_COOLDOWN_SEC` | `10` / `60` | Verification-code lifetime and resend cooldown |
 
 See `.env.example`.
+
+### Email verification at signup (free setup)
+
+Verification turns on **only** when an email provider is configured;
+deploying this code without one changes nothing (signup returns a token
+immediately, existing accounts are treated as verified). When enabled,
+new accounts get a 6-digit code by email (hashed at rest, 10-minute
+expiry, max 5 attempts, 60-second resend cooldown) and cannot log in,
+be searched, or use the API/WebSocket until `POST /api/verify-email`
+succeeds.
+
+**Option A — Generic webhook (first priority when set):** set
+`EMAIL_WEBHOOK_URL=https://your-relay.example/send` and
+`EMAIL_WEBHOOK_SECRET=<long random secret>` in the host dashboard.
+For each verification email the server POSTs JSON
+`{to, subject, text, secret}` to that URL (15s timeout); your receiver
+must reject requests whose `secret` does not match and deliver the
+message. If the webhook fails, Brevo/Resend/SMTP are tried next when
+configured. Use HTTPS so the secret and code stay encrypted.
+
+**Option B — Brevo HTTPS API (recommended on Render free tier):**
+Render's free tier blocks outbound SMTP ports, so SMTP sending times
+out there; the HTTPS API works. In Brevo: verify a sender
+(Senders & IPs), create an API key (SMTP & API → API Keys, `xkeysib-…`),
+then set `BREVO_API_KEY=<key>` and
+`EMAIL_FROM=S+ <verified-sender@example.com>` in the host dashboard.
+Existing `SMTP_*` vars can stay as fallback.
+
+**Option C — Resend:** free tier (Dec 2026) is 3,000
+emails/month, max 100/day. Sign up free at resend.com, create an API
+key, verify a sending domain you own (DNS records Resend shows), then
+set `RESEND_API_KEY` and `EMAIL_FROM=S+ <noreply@your-domain>` in the
+host dashboard. Note: without a verified domain, Resend's
+`onboarding@resend.dev` sender only delivers to your own account email —
+good for testing, not public signup.
+
+**Option D — Gmail SMTP (no domain needed; not on Render free):** turn on 2-Step
+Verification, create an App Password
+(myaccount.google.com/apppasswords), then set `SMTP_HOST=smtp.gmail.com`,
+`SMTP_PORT=465`, `SMTP_USER=you@gmail.com`, `SMTP_PASS=<app password>`,
+`EMAIL_FROM=S+ <you@gmail.com>`. Free Gmail allows ~500 recipients/day;
+the sender address shown is your Gmail address, and heavy use can get
+the mailbox temporarily locked — fine for launch, migrate to Resend
+with a domain as you grow.
 
 ## API contract
 
@@ -82,8 +134,10 @@ Auth: `Authorization: Bearer <token>`.
 | Method & path | Body / query | Success | Errors |
 |---|---|---|---|
 | `GET /health` | — | `{ok:true}` | — |
-| `POST /api/register` | `{email,password,province,displayName?}` | `201 {token,user}` | `400` invalid, `409` email exists, `429` rate limit |
-| `POST /api/login` | `{email,password}` | `{token,user}` | `401` bad credentials |
+| `POST /api/register` | `{email,password,province,displayName?}` | `201 {token,user}`, or with email verification enabled `201 {needsVerification:true,email,emailSent}` (no token until verified) | `400` invalid, `409` email exists, `429` rate limit |
+| `POST /api/verify-email` | `{email,code}` 6-digit code from email | `200 {token,user}` | `400 {errorCode:INVALID_CODE,messageFa}` wrong/expired/too many attempts (max 5) |
+| `POST /api/resend-code` | `{email}` | `200 {ok:true}` always (generic, no account enumeration; 60s cooldown) | `429` rate limit |
+| `POST /api/login` | `{email,password}` | `{token,user}` | `401` bad credentials, `403 {errorCode:EMAIL_NOT_VERIFIED,needsVerification:true,messageFa}` unverified account |
 | `GET /api/me` | auth | `{user}` | `401` |
 | `POST /api/profile` | auth `{displayName?,province?}` (≥1 field) | `{user}` | `400` invalid/empty |
 | `GET /api/users/search?q=` | auth, substring of email OR displayName, case-insensitive | `{users:[...]}` max 20, excludes self + blocked (either direction) | `400` no `q`/`email` |
