@@ -29,6 +29,7 @@ const { handleUpgrade } = require('./ws');
 const { emailConfig, sendVerificationEmail } = require('./email');
 const { smsConfig, sendVerificationSms } = require('./sms');
 const { askAi } = require('./ai');
+const { sendPrivacy } = require('./privacy');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -630,6 +631,7 @@ async function handle(req, res) {
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
   if (route === 'GET /health') return sendJson(res, 200, { ok: true });
   if (route === 'GET /') return sendJson(res, 200, { ok: true, service: 'S+' });
+  if (route === 'GET /privacy' || route === 'GET /privacy-policy') return sendPrivacy(res);
 
   // What signup options this server can actually deliver codes for, so
   // the app never promises an SMS/email code it cannot send.
