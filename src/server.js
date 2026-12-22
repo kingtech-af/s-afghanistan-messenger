@@ -36,15 +36,18 @@ const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, '..', 'data', 'd
 const TOKEN_TTL_MS = (parseFloat(process.env.TOKEN_TTL_DAYS || '30') || 30) * 24 * 60 * 60 * 1000;
 const AUTH_RATE_LIMIT = parseInt(process.env.AUTH_RATE_LIMIT || '60', 10); // per IP per 15 min
 const BODY_LIMIT = 600 * 1024; // fits 300KB media as base64 (~400KB) + JSON overhead
+const MESSAGE_BODY_LIMIT = 7.5 * 1024 * 1024; // v2.22: 5MB video as base64 (~6.7MB) + JSON
 const TEXT_LIMIT = 4000;
 const IMAGE_LIMIT = 300 * 1024; // decoded bytes
 const AVATAR_LIMIT = 60 * 1024; // decoded bytes (app sends ~256px JPEG)
 const VOICE_LIMIT = 200 * 1024; // decoded bytes
+const VIDEO_LIMIT = 5 * 1024 * 1024; // decoded bytes; free-tier friendly cap
 const GROUP_MAX_MEMBERS = 100; // including the creator/admin
 const SEARCH_MAX = 20;
 const MESSAGES_MAX = 200; // last N per conversation/group
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const VOICE_MIMES = new Set(['audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/aac']);
+const VIDEO_MIMES = new Set(['video/mp4', 'video/3gpp', 'video/webm', 'video/quicktime']);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 /* Email verification at signup (active only when an email provider is
@@ -532,12 +535,16 @@ function sendJson(res, status, obj) {
 const fail = (res, status, error) => sendJson(res, status, { error });
 
 function readBody(req) {
+  // Only message sending may carry a (capped) video; every other route
+  // keeps the small body limit.
+  const limit = req.method === 'POST' && String(req.url || '').startsWith('/api/messages')
+    ? MESSAGE_BODY_LIMIT : BODY_LIMIT;
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on('data', (c) => {
       size += c.length;
-      if (size > BODY_LIMIT) {
+      if (size > limit) {
         reject(Object.assign(new Error('Request body too large'), { status: 413 }));
         req.destroy();
         return;
@@ -577,8 +584,8 @@ function parseMedia(kind, body, limitOverride) {
     mediaBase64 = dataUrl[2];
   }
   mediaBase64 = mediaBase64.replace(/\s+/g, '');
-  if (!mediaBase64) return { error: 'mediaBase64 is required for image/voice messages', status: 400 };
-  const allowed = kind === 'image' ? IMAGE_MIMES : VOICE_MIMES;
+  if (!mediaBase64) return { error: 'mediaBase64 is required for image/voice/video messages', status: 400 };
+  const allowed = kind === 'image' ? IMAGE_MIMES : kind === 'video' ? VIDEO_MIMES : VOICE_MIMES;
   if (!allowed.has(mediaMime)) {
     return { error: `Invalid mediaMime for ${kind} (allowed: ${[...allowed].join(', ')})`, status: 400 };
   }
@@ -587,7 +594,7 @@ function parseMedia(kind, body, limitOverride) {
   }
   const buf = Buffer.from(mediaBase64, 'base64');
   const decoded = buf.length;
-  const limit = limitOverride || (kind === 'image' ? IMAGE_LIMIT : VOICE_LIMIT);
+  const limit = limitOverride || (kind === 'image' ? IMAGE_LIMIT : kind === 'video' ? VIDEO_LIMIT : VOICE_LIMIT);
   if (decoded > limit) {
     return { error: `${kind} too large (max ${Math.floor(limit / 1024)}KB decoded)`, status: 413 };
   }
@@ -603,6 +610,10 @@ function parseMedia(kind, body, limitOverride) {
     : mediaMime === 'audio/mpeg' ? sig([0x49, 0x44, 0x33]) || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
     : mediaMime === 'audio/aac' ? buf[0] === 0xff && (buf[1] & 0xf6) === 0xf0
     : mediaMime === 'audio/mp4' ? sig([0x66, 0x74, 0x79, 0x70], 4) // ftyp
+    : mediaMime === 'video/webm' ? sig([0x1a, 0x45, 0xdf, 0xa3]) // EBML
+    : (mediaMime === 'video/mp4' || mediaMime === 'video/3gpp'
+        || mediaMime === 'video/quicktime')
+      ? sig([0x66, 0x74, 0x79, 0x70], 4) // ftyp box
     : false;
   if (!magicOk) return { error: 'Media content does not match mediaMime', status: 400 };
   return { mediaBase64, mediaMime };
@@ -1310,7 +1321,7 @@ async function handle(req, res) {
       return fail(res, 400, 'Exactly one of toEmail or groupId is required');
     }
     const kind = body.kind === undefined ? 'text' : body.kind;
-    if (!['text', 'image', 'voice'].includes(kind)) return fail(res, 400, 'kind must be text, image or voice');
+    if (!['text', 'image', 'voice', 'video'].includes(kind)) return fail(res, 400, 'kind must be text, image, voice or video');
     const text = typeof body.text === 'string' ? body.text : '';
     if (text.length > TEXT_LIMIT) return fail(res, 400, `Text too long (max ${TEXT_LIMIT} characters)`);
     if (kind === 'text' && !text.trim()) return fail(res, 400, 'text is required');
@@ -1318,12 +1329,12 @@ async function handle(req, res) {
     let mediaBase64 = null;
     let mediaMime = null;
     let durationSec = null;
-    if (kind === 'image' || kind === 'voice') {
+    if (kind === 'image' || kind === 'voice' || kind === 'video') {
       const media = parseMedia(kind, body);
       if (media.error) return fail(res, media.status, media.error);
       mediaBase64 = media.mediaBase64;
       mediaMime = media.mediaMime;
-      if (kind === 'voice' && body.durationSec !== undefined && body.durationSec !== null) {
+      if ((kind === 'voice' || kind === 'video') && body.durationSec !== undefined && body.durationSec !== null) {
         const d = Number(body.durationSec);
         if (!Number.isFinite(d) || d < 0 || d > 3600) return fail(res, 400, 'Invalid durationSec');
         durationSec = d;
