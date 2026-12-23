@@ -36,6 +36,7 @@ a{color:#047857}.note{background:#ecfdf5;border:1px solid #a7f3d0;border-radius:
 
 <h2>Email verification</h2>
 <p>When you create an account, a verification code is sent to your email address through an email delivery provider. Your email is used for account verification and account-related messages only.</p>
+<p>If you sign in with Google or Facebook, S+ receives only your name, email address (if the provider shares it) and provider account ID from that provider, and uses them to create or sign in to your S+ account. S+ never receives your Google or Facebook password.</p>
 
 <h2>How data is used</h2>
 <ul>

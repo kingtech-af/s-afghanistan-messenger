@@ -30,6 +30,7 @@ const { emailConfig, sendVerificationEmail } = require('./email');
 const { smsConfig, sendVerificationSms } = require('./sms');
 const { askAi } = require('./ai');
 const { sendPrivacy } = require('./privacy');
+const oauth = require('./oauth'); // v2.23 Google/Facebook login (free)
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -107,6 +108,11 @@ function publicUser(u) {
     phoneVerified: u.phone ? u.phoneVerified !== false : false,
     accountType: u.phone && String(u.email).endsWith('@phone.splus')
       ? 'phone' : 'email',
+    // v2.23 social login providers linked to this account.
+    authProviders: [
+      ...(u.googleId ? ['google'] : []),
+      ...(u.facebookId ? ['facebook'] : []),
+    ],
     online: Boolean(u.online),
     lastSeen: typeof u.lastSeen === 'number' ? u.lastSeen : null,
   };
@@ -282,6 +288,59 @@ function userForToken(token) {
     return null;
   }
   return store.data.users.find((u) => u.id === session.userId) || null;
+}
+
+/* ---- v2.23 social login (Google/Facebook) ----
+ * Find by provider id, else link to the existing account with the same
+ * verified email (so King's email account and Google account become one),
+ * else create a fresh account. Social accounts get an unusable random
+ * password hash; email+password login keeps working for linked accounts. */
+async function upsertSocialUser(provider, profile) {
+  const idField = provider === 'google' ? 'googleId' : 'facebookId';
+  let user = store.data.users.find((u) => u[idField] === profile.providerId);
+  if (!user && profile.email && profile.emailVerified) {
+    user = findUser(profile.email);
+  }
+  if (user) {
+    let changed = false;
+    if (user[idField] !== profile.providerId) {
+      user[idField] = profile.providerId; changed = true;
+    }
+    if (profile.emailVerified && user.emailVerified === false) {
+      user.emailVerified = true; user.verification = null; changed = true;
+    }
+    if (changed) await store.save();
+    return user;
+  }
+  const email = profile.email ||
+    `${provider}${profile.providerId}@${provider}.splus`;
+  user = {
+    id: crypto.randomUUID(), splusId: newSplusId(),
+    email, phone: null, phoneVerified: false,
+    province: '', displayName: profile.displayName || emailPrefix(email),
+    online: false, lastSeen: Date.now(),
+    passwordHash: await hashPassword(crypto.randomBytes(32).toString('hex')),
+    createdAt: Date.now(),
+    avatarBase64: null, avatarMime: null, avatarUpdatedAt: null,
+    emailVerified: true, verification: null,
+    googleId: provider === 'google' ? profile.providerId : null,
+    facebookId: provider === 'facebook' ? profile.providerId : null,
+  };
+  store.data.users.push(user);
+  await store.save();
+  return user;
+}
+/* One-time codes handed to the app via splus://auth?code=... and exchanged
+ * once (5 min) for a session token, so the token itself never travels in
+ * a deep link. Hashed at rest in memory; a server restart just means the
+ * user taps the login button again. */
+const socialCodes = new Map(); // codeHash -> { userId, expiresAt }
+function newSocialCode(user) {
+  const code = crypto.randomBytes(32).toString('base64url');
+  const now = Date.now();
+  for (const [k, v] of socialCodes) if (v.expiresAt < now) socialCodes.delete(k);
+  socialCodes.set(tokenHash(code), { userId: user.id, expiresAt: now + 5 * 60 * 1000 });
+  return code;
 }
 
 const isBlocked = (a, b) =>
@@ -642,13 +701,64 @@ async function handle(req, res) {
       // v2.16: phone signup removed (King's decision); email only.
       phoneSignup: false,
       phoneCode: false,
+      // v2.23 social login: true only when the free provider app keys
+      // are set on the server (see SOCIAL-LOGIN-FA.md).
+      googleLogin: oauth.configured('google'),
+      facebookLogin: oauth.configured('facebook'),
     });
+  }
+
+  // --- v2.23 social login: browser flow, returns to splus://auth ---
+  const socialMatch = /^\/auth\/(google|facebook)\/(start|callback)$/
+    .exec(url.pathname);
+  if (req.method === 'GET' && socialMatch) {
+    const [, provider, step] = socialMatch;
+    const backToApp = (params) => {
+      res.writeHead(302, {
+        Location: `splus://auth?${new URLSearchParams(params).toString()}`,
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+    };
+    if (!oauth.configured(provider)) {
+      return sendJson(res, 503, {
+        error: `${provider} login is not configured on this server`,
+        errorCode: 'SOCIAL_NOT_CONFIGURED',
+        messageFa: 'ورود با این حساب هنوز روی سرور فعال نشده است؛ با ایمیل وارد شو.',
+      });
+    }
+    if (step === 'start') {
+      res.writeHead(302, {
+        Location: oauth.authorizeUrl(provider),
+        'Cache-Control': 'no-store',
+      });
+      return res.end();
+    }
+    // callback
+    if (url.searchParams.get('error')) {
+      return backToApp({ error: 'cancelled', provider });
+    }
+    const code = url.searchParams.get('code') || '';
+    if (!code || !oauth.checkState(provider, url.searchParams.get('state'))) {
+      return backToApp({ error: 'invalid_state', provider });
+    }
+    try {
+      const profile = await oauth.fetchProfile(provider, code);
+      const user = await upsertSocialUser(provider, profile);
+      user.lastSeen = Date.now();
+      await store.save();
+      return backToApp({ code: newSocialCode(user), provider });
+    } catch (err) {
+      console.error(`[oauth] ${provider} callback failed: ${err.message}`);
+      return backToApp({ error: 'provider_failed', provider });
+    }
   }
 
   // --- auth endpoints (rate limited) ---
   if (route === 'POST /api/register' || route === 'POST /api/login' ||
       route === 'POST /api/verify-email' || route === 'POST /api/verify-code' ||
-      route === 'POST /api/resend-code') {
+      route === 'POST /api/resend-code' ||
+      route === 'POST /api/auth/exchange') {
     const ip = clientIp(req);
     if (rateLimited(`auth:${ip}`, AUTH_RATE_LIMIT, 15 * 60 * 1000)) {
       return fail(res, 429, 'Too many attempts, try again later');
@@ -656,6 +766,23 @@ async function handle(req, res) {
     const body = await readBody(req);
     const email = normEmail(body.email);
     const password = typeof body.password === 'string' ? body.password : '';
+
+    // v2.23: exchange the one-time social-login code for a session token.
+    if (route === 'POST /api/auth/exchange') {
+      const code = typeof body.code === 'string' ? body.code : '';
+      const entry = code ? socialCodes.get(tokenHash(code)) : null;
+      if (entry) socialCodes.delete(tokenHash(code)); // single use
+      const user = entry && entry.expiresAt > Date.now()
+        ? store.data.users.find((u) => u.id === entry.userId) : null;
+      if (!user) return sendJson(res, 401, {
+        error: 'Invalid or expired login code',
+        errorCode: 'SOCIAL_CODE_INVALID',
+        messageFa: 'ورود کامل نشد؛ دوباره دکمه ورود را بزن.',
+      });
+      user.lastSeen = Date.now();
+      const token = await issueToken(user);
+      return sendJson(res, 200, { token, user: publicUser(user) });
+    }
 
     if (route === 'POST /api/verify-email' || route === 'POST /api/verify-code') {
       const code = String(body.code ?? '').replace(/\D/g, '');
