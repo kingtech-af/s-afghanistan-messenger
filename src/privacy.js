@@ -14,7 +14,7 @@ a{color:#047857}.note{background:#ecfdf5;border:1px solid #a7f3d0;border-radius:
 </head>
 <body>
 <h1>S+ Privacy Policy</h1>
-<p><strong>Last updated:</strong> 22 December 2026</p>
+<p><strong>Last updated:</strong> 23 December 2026</p>
 <p>S+ is a free messaging app with chat, groups, voice and video calls, and the Arabzada AI assistant. This page explains, honestly and in plain language, what data S+ collects and how it is used.</p>
 
 <h2>Data we collect</h2>
@@ -50,7 +50,7 @@ a{color:#047857}.note{background:#ecfdf5;border:1px solid #a7f3d0;border-radius:
 <p>Data is stored on cloud hosting and database services used to run S+ (currently Render and Upstash). These providers process data only to host the service.</p>
 
 <h2>Keeping and deleting data</h2>
-<p>Your account data and messages are kept while your account exists. You can delete your own messages in the app, and you can delete your account in Settings, which removes your account. Backups may retain deleted data for a short time before being overwritten.</p>
+<p><strong>Messages are automatically deleted from our server 48 hours after they are sent</strong> (text, photos, voice messages, videos and call records, in one-to-one and group chats). After that they no longer appear in chat history. Your account data is kept while your account exists. You can also delete your own messages earlier in the app, and you can delete your account in Settings, which removes your account. Backups may retain deleted data for a short time before being overwritten.</p>
 
 <h2>Children</h2>
 <p>S+ is not directed at children under 13. If you believe a child has created an account, contact us and we will remove it.</p>

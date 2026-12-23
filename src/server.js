@@ -47,6 +47,16 @@ const VIDEO_LIMIT = 5 * 1024 * 1024; // decoded bytes; free-tier friendly cap
 const GROUP_MAX_MEMBERS = 100; // including the creator/admin
 const SEARCH_MAX = 20;
 const MESSAGES_MAX = 200; // last N per conversation/group
+/* v2.27 (King's decision 2026-12-23): every message (text, photo, voice,
+ * video and call-end card, 1:1 and group) is hard-deleted from the server
+ * 48 hours after it was sent. This keeps the free database small and
+ * limits how long chat history exists. MESSAGE_TTL_HOURS may override
+ * (tests); the shipped default is exactly 48. */
+const MESSAGE_TTL_HOURS = (() => {
+  const v = parseFloat(process.env.MESSAGE_TTL_HOURS || '48');
+  return Number.isFinite(v) && v > 0 ? v : 48;
+})();
+const MESSAGE_TTL_MS = MESSAGE_TTL_HOURS * 60 * 60 * 1000;
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const VOICE_MIMES = new Set(['audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/aac']);
 const VIDEO_MIMES = new Set(['video/mp4', 'video/3gpp', 'video/webm', 'video/quicktime']);
@@ -366,6 +376,47 @@ function touchLastSeen(user) {
   schedulePersist();
 }
 
+/* v2.27: 48-hour auto-delete. Expired messages are removed from memory
+ * first (so they are never served again), then persisted. A save only
+ * happens when something was actually pruned, so the sweep itself does
+ * not burn free-tier database bandwidth. Affected online users get a
+ * 'messages-expired' push so an open chat refreshes at once. */
+let lastPruneAt = 0;
+function pruneExpiredMessages(now = Date.now()) {
+  lastPruneAt = now;
+  if (!storeLoaded || !Array.isArray(store.data.messages)) return 0;
+  const cutoff = now - MESSAGE_TTL_MS;
+  const expired = [];
+  const kept = [];
+  for (const m of store.data.messages) {
+    if (typeof m.ts === 'number' && m.ts > cutoff) kept.push(m);
+    else expired.push(m);
+  }
+  if (!expired.length) return 0;
+  store.data.messages = kept;
+  store.save().catch((err) =>
+    console.error('[ttl] save after pruning failed', err));
+  const ids = expired.map((m) => m.id).filter(Boolean);
+  const recipients = new Set();
+  for (const m of expired) {
+    if (m.fromEmail) recipients.add(m.fromEmail);
+    if (m.toEmail) recipients.add(m.toEmail);
+    if (m.groupId) {
+      const g = store.data.groups.find((x) => x.id === m.groupId);
+      if (g) for (const e of g.members) recipients.add(e);
+    }
+  }
+  for (const email of recipients) {
+    pushTo(email, { type: 'messages-expired', ids, messageTtlHours: MESSAGE_TTL_HOURS });
+  }
+  console.log(`[ttl] auto-deleted ${expired.length} message(s) older than ${MESSAGE_TTL_HOURS}h`);
+  return expired.length;
+}
+/* Lazy sweep on traffic, at most once a minute (plus boot + interval). */
+function maybePruneExpiredMessages() {
+  if (Date.now() - lastPruneAt >= 60 * 1000) pruneExpiredMessages();
+}
+
 /* ---------------- rate limiting ---------------- */
 const rateHits = new Map(); // key -> [timestamps]
 function rateLimited(key, limit, windowMs) {
@@ -683,12 +734,13 @@ function parseMedia(kind, body, limitOverride) {
 
 async function handle(req, res) {
   await storeReady; // no-op after boot; remote failure = degraded mode, still serves
+  maybePruneExpiredMessages(); // v2.27: never serve messages older than 48h
   await ensureSplusIds();
   const url = new URL(req.url, 'http://localhost');
   const route = `${req.method} ${url.pathname}`;
 
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
-  if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.26.2', store: { remote: store.remoteEnabled, degraded: store.remoteDegraded, initError: store.initError, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError } });
+  if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.27.0', messageTtlHours: MESSAGE_TTL_HOURS, store: { remote: store.remoteEnabled, degraded: store.remoteDegraded, initError: store.initError, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError } });
   if (route === 'GET /') return sendJson(res, 200, { ok: true, service: 'S+' });
   if (route === 'GET /privacy' || route === 'GET /privacy-policy') return sendPrivacy(res);
 
@@ -1568,7 +1620,7 @@ async function handle(req, res) {
       );
     }
     messages = messages.sort((a, b) => a.ts - b.ts).slice(-MESSAGES_MAX);
-    return sendJson(res, 200, { messages });
+    return sendJson(res, 200, { messages, messageTtlHours: MESSAGE_TTL_HOURS });
   }
 
   if (route === 'POST /api/messages/read') {
@@ -1843,12 +1895,19 @@ const heartbeat = setInterval(() => {
   }
 }, 15000);
 heartbeat.unref();
+/* v2.27: sweep expired messages even with no traffic (free host may
+ * sleep; the boot + lazy sweeps cover wake-up). */
+const ttlSweep = setInterval(() => {
+  if (storeLoaded) pruneExpiredMessages();
+}, 15 * 60 * 1000);
+ttlSweep.unref();
 
 /* ---------------- boot + graceful shutdown ---------------- */
 
 if (require.main === module) {
   storeReady
     .then((mode) => {
+      pruneExpiredMessages(); // v2.27: drop >48h history before serving
       server.listen(PORT, HOST, () => {
         console.log(
           `S messenger server listening on http://${HOST}:${PORT} ` +
@@ -1868,6 +1927,7 @@ if (require.main === module) {
     shuttingDown = true;
     console.log(`[server] ${signal} received, shutting down…`);
     clearInterval(heartbeat);
+    clearInterval(ttlSweep);
     if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
     for (const set of socketsByEmail.values()) for (const conn of set) conn.close(1001);
     server.close(async () => {
