@@ -688,7 +688,7 @@ async function handle(req, res) {
   const route = `${req.method} ${url.pathname}`;
 
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
-  if (route === 'GET /health') return sendJson(res, 200, { ok: true });
+  if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.26.1', store: { remote: store.remoteEnabled, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError } });
   if (route === 'GET /') return sendJson(res, 200, { ok: true, service: 'S+' });
   if (route === 'GET /privacy' || route === 'GET /privacy-policy') return sendPrivacy(res);
 
@@ -1332,6 +1332,9 @@ async function handle(req, res) {
           groupName: g ? g.name : null,
           kind: m.kind || 'text',
           text: typeof m.text === 'string' ? m.text.slice(0, 500) : '',
+          callType: m.callType || null,
+          callStatus: m.callStatus || null,
+          durationSec: m.durationSec || null,
           ts: m.ts,
         };
       });
@@ -1450,14 +1453,42 @@ async function handle(req, res) {
       return fail(res, 400, 'Exactly one of toEmail or groupId is required');
     }
     const kind = body.kind === undefined ? 'text' : body.kind;
-    if (!['text', 'image', 'voice', 'video'].includes(kind)) return fail(res, 400, 'kind must be text, image, voice or video');
-    const text = typeof body.text === 'string' ? body.text : '';
+    if (!['text', 'image', 'voice', 'video', 'call'].includes(kind)) return fail(res, 400, 'kind must be text, image, voice, video or call');
+    let text = typeof body.text === 'string' ? body.text : '';
     if (text.length > TEXT_LIMIT) return fail(res, 400, `Text too long (max ${TEXT_LIMIT} characters)`);
     if (kind === 'text' && !text.trim()) return fail(res, 400, 'text is required');
 
     let mediaBase64 = null;
     let mediaMime = null;
     let durationSec = null;
+    // v2.25 call-end card (WhatsApp-style bubble in the 1:1 chat).
+    // Either side may report the finished call; callId dedupes so the
+    // chat gets exactly one card. callerEmail keeps the direction
+    // right no matter which side reported it first.
+    let callId = null;
+    let callerEmail = null;
+    let callType = null;
+    let callStatus = null;
+    if (kind === 'call') {
+      if (groupId) return fail(res, 400, 'call records are only for 1:1 chats');
+      callId = cleanStr(body.callId) || '';
+      if (!/^[A-Za-z0-9-]{8,80}$/.test(callId)) return fail(res, 400, 'Invalid callId');
+      callerEmail = normEmail(body.callerEmail);
+      if (callerEmail !== me.email && callerEmail !== toEmail) {
+        return fail(res, 400, 'callerEmail must be one of the two users');
+      }
+      callType = body.callType === 'video' ? 'video' : body.callType === 'voice' ? 'voice' : null;
+      if (!callType) return fail(res, 400, 'callType must be voice or video');
+      const statuses = ['ended', 'no-answer', 'declined', 'cancelled', 'busy', 'missed', 'failed'];
+      callStatus = statuses.includes(body.callStatus) ? body.callStatus : null;
+      if (!callStatus) return fail(res, 400, 'Invalid callStatus');
+      const d = Number(body.durationSec || 0);
+      if (!Number.isFinite(d) || d < 0 || d > 86400) return fail(res, 400, 'Invalid durationSec');
+      durationSec = Math.floor(d);
+      if (callStatus !== 'ended') durationSec = 0;
+      // Fallback text so older app versions still show something sane.
+      text = callType === 'video' ? '🎥 تماس تصویری' : '📞 تماس صوتی';
+    }
     if (kind === 'image' || kind === 'voice' || kind === 'video') {
       const media = parseMedia(kind, body);
       if (media.error) return fail(res, media.status, media.error);
@@ -1483,6 +1514,14 @@ async function handle(req, res) {
       if (isBlocked(me.email, toEmail)) return fail(res, 403, 'Messaging is blocked between these users');
     }
 
+    if (kind === 'call') {
+      const existing = store.data.messages.find((m) => m.kind === 'call'
+        && m.callId === callId && !m.deleted
+        && ((m.fromEmail === me.email && m.toEmail === toEmail)
+          || (m.fromEmail === toEmail && m.toEmail === me.email)));
+      if (existing) return sendJson(res, 200, { message: existing, duplicate: true });
+    }
+
     const message = {
       id: crypto.randomUUID(),
       fromEmail: me.email,
@@ -1493,6 +1532,10 @@ async function handle(req, res) {
       mediaBase64,
       mediaMime,
       durationSec,
+      callId,
+      callerEmail,
+      callType,
+      callStatus,
       ts: Date.now(),
       readBy: [me.email],
       deleted: false,

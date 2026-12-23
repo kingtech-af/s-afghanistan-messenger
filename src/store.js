@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 
 /**
  * Tiny JSON store with atomic file writes (write temp file, fsync, rename).
@@ -112,6 +113,9 @@ class Store {
     this.file = file;
     this.data = emptyData();
     this._queue = Promise.resolve();
+    this.lastSaveOkAt = null;
+    this.lastSaveError = null;
+    this._retryTimer = null;
 
     const url = opts.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
     const token = opts.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
@@ -151,6 +155,9 @@ class Store {
   }
 
   _decryptSnapshot(stored) {
+    if (typeof stored === 'string' && stored.startsWith('gz:v1:')) {
+      return zlib.gunzipSync(Buffer.from(stored.slice(6), 'base64')).toString('utf8');
+    }
     if (typeof stored !== 'string' || !stored.startsWith('enc:v1:')) return stored;
     if (!this._encKey) throw new Error('DB snapshot is encrypted but DB_ENCRYPTION_KEY is not set');
     const buf = Buffer.from(stored.slice('enc:v1:'.length), 'base64');
@@ -213,6 +220,13 @@ class Store {
     // Backup manifest points at the same chunks (best-effort).
     await this._remoteCommand(['SET', `${this.remoteKey}:backup:meta`, meta])
       .catch((err) => console.error(`[store] backup write failed: ${err.message}`));
+    if (!this._legacyCleaned) {
+      this._legacyCleaned = true;
+      // Free the old single-value + backup copies (2x DB size) now that a
+      // chunked snapshot + backup manifest exist; storage quota matters.
+      this._remoteCommand(['DEL', this.remoteKey]).catch(() => {});
+      this._remoteCommand(['DEL', `${this.remoteKey}:backup`]).catch(() => {});
+    }
     const prevGen = this._remoteGen;
     const prevChunks = this._remoteChunks || 0;
     this._remoteGen = gen;
@@ -324,13 +338,35 @@ class Store {
     if (this._queuedSave) return this._queuedSave;
     const run = this._queue.then(async () => {
       this._queuedSave = null; // writing now; a new save queues behind us
-      const snapshot = this._encryptSnapshot(JSON.stringify(this.data));
+      const plain = this._encryptSnapshot(JSON.stringify(this.data));
+      // Gzip shrinks text-heavy snapshots (less Upstash bandwidth/quota).
+      const snapshot = this._encKey ? plain
+        : 'gz:v1:' + zlib.gzipSync(Buffer.from(plain, 'utf8')).toString('base64');
       if (this.remoteEnabled) {
-        await this._writeChunked(snapshot);
-        await this._writeFile(snapshot).catch((err) =>
-          console.error(`[store] local cache write failed (remote OK): ${err.message}`));
+        try {
+          await this._writeChunked(snapshot);
+          this.lastSaveOkAt = Date.now();
+          this.lastSaveError = null;
+        } catch (err) {
+          // NEVER fail user actions (messages/login) because remote
+          // persistence is down/quota-exhausted: keep serving from memory
+          // + local file and retry in the background (throttled).
+          this.lastSaveError = String(err && err.message || err).slice(0, 200);
+          console.error(`[store] remote save failed (serving from memory, will retry): ${this.lastSaveError}`);
+          if (!this._retryTimer) {
+            this._retryTimer = setTimeout(() => {
+              this._retryTimer = null;
+              this.save().catch(() => {});
+            }, 60000);
+            if (this._retryTimer.unref) this._retryTimer.unref();
+          }
+        }
+        await this._writeFile(plain).catch((err) =>
+          console.error(`[store] local cache write failed: ${err.message}`));
       } else {
-        await this._writeFile(snapshot);
+        await this._writeFile(plain);
+        this.lastSaveOkAt = Date.now();
+        this.lastSaveError = null;
       }
     });
     this._queuedSave = run;
