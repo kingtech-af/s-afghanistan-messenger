@@ -740,7 +740,7 @@ async function handle(req, res) {
   const route = `${req.method} ${url.pathname}`;
 
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
-  if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.27.0', messageTtlHours: MESSAGE_TTL_HOURS, store: { remote: store.remoteEnabled, degraded: store.remoteDegraded, initError: store.initError, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError } });
+  if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.28.0', messageTtlHours: MESSAGE_TTL_HOURS, store: { remote: store.remoteEnabled, degraded: store.remoteDegraded, initError: store.initError, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError } });
   if (route === 'GET /') return sendJson(res, 200, { ok: true, service: 'S+' });
   if (route === 'GET /privacy' || route === 'GET /privacy-policy') return sendPrivacy(res);
 
@@ -1611,12 +1611,13 @@ async function handle(req, res) {
       if (!group) return fail(res, 404, 'Group not found');
       if (!group.members.includes(me.email)) return fail(res, 403, 'You are not a member of this group');
       const since = (group.memberSince && group.memberSince[me.email]) || 0;
-      messages = store.data.messages.filter((m) => m.groupId === groupId && m.ts >= since);
+      messages = store.data.messages.filter((m) => !m.deleted && m.groupId === groupId && m.ts >= since);
     } else {
       messages = store.data.messages.filter(
         (m) =>
-          (m.fromEmail === me.email && m.toEmail === withEmail) ||
-          (m.fromEmail === withEmail && m.toEmail === me.email)
+          !m.deleted &&
+          ((m.fromEmail === me.email && m.toEmail === withEmail) ||
+          (m.fromEmail === withEmail && m.toEmail === me.email))
       );
     }
     messages = messages.sort((a, b) => a.ts - b.ts).slice(-MESSAGES_MAX);
@@ -1641,7 +1642,7 @@ async function handle(req, res) {
       const inScope = group
         ? m.groupId === group.id
         : m.fromEmail === withEmail && m.toEmail === me.email;
-      if (inScope && m.fromEmail !== me.email && !m.readBy.includes(me.email)) {
+      if (inScope && !m.deleted && m.fromEmail !== me.email && !m.readBy.includes(me.email)) {
         m.readBy.push(me.email);
         updated++;
       }
@@ -1663,6 +1664,9 @@ async function handle(req, res) {
     const message = store.data.messages.find((m) => m.id === safeDecode(deleteMessageMatch[1]));
     if (!message) return fail(res, 404, 'Message not found');
     if (message.fromEmail !== me.email) return fail(res, 403, 'Only the sender can delete this message');
+    // v2.28: tombstone kept only for call-card dedupe/idempotent re-delete
+    // until the 48h TTL prune; history/events never serve deleted messages,
+    // so it disappears for sender, receiver and group at once.
     if (!message.deleted) {
       message.deleted = true;
       message.text = '';
