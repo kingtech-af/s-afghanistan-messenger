@@ -18,10 +18,21 @@ const crypto = require('node:crypto');
  * If only one of the two env vars is set, remote mode stays OFF and a
  * warning is logged — it never silently half-configures.
  *
- * LIMITS: single-process only (no locking between replicas). The snapshot
- * is one Redis value, so the whole DB (incl. base64 media) is rewritten on
- * every save — fine at small scale, not a real database. See README.
+ * LIMITS: single-process only (no locking between replicas). The whole DB
+ * (incl. base64 media) is rewritten on every save — fine at small scale,
+ * not a real database. See README.
+ *
+ * v2.26 fix: Upstash free tier rejects any single request over 10 MB.
+ * Once stored videos/photos pushed the one-value snapshot past that, EVERY
+ * save failed with HTTP 500 ("Internal server error" on voice AND text).
+ * The snapshot is now split into <1 MB chunks under generation keys
+ * (`<key>:g<gen>:<i>`) with a small manifest at `<key>:meta` written last,
+ * so a torn write never replaces the last good snapshot. Legacy single-key
+ * snapshots still load. Saves are also coalesced and one failed save no
+ * longer poisons the queue for every later save.
  */
+
+const CHUNK_CHARS = 900 * 1024; // safely under Upstash request limits
 
 const KEYS = ['users', 'messages', 'blocks', 'sessions', 'groups'];
 
@@ -169,26 +180,78 @@ class Store {
    * server fails closed instead of overwriting the remote DB with an
    * empty local one. Returns 'file' | 'remote' | 'remote-seeded'.
    */
+  /** Read a chunked snapshot via its manifest key; null if none/corrupt. */
+  async _readChunked(metaKey) {
+    const rawMeta = await this._remoteCommand(['GET', metaKey]);
+    if (!rawMeta) return null;
+    let meta;
+    try { meta = JSON.parse(rawMeta); } catch { return null; }
+    if (!meta || meta.v !== 2 || !meta.gen || !Number.isInteger(meta.chunks)) return null;
+    const parts = [];
+    for (let i = 0; i < meta.chunks; i++) {
+      const part = await this._remoteCommand(['GET', `${this.remoteKey}:g${meta.gen}:${i}`]);
+      if (typeof part !== 'string') return null; // torn/corrupt: caller falls back
+      parts.push(part);
+    }
+    const snapshot = parts.join('');
+    if (meta.len && snapshot.length !== meta.len) return null;
+    this._remoteGen = meta.gen;
+    this._remoteChunks = meta.chunks;
+    return snapshot;
+  }
+
+  /** Write snapshot in chunks; manifest last so readers never see a torn DB. */
+  async _writeChunked(snapshot) {
+    const gen = `${Date.now().toString(36)}${crypto.randomBytes(4).toString('hex')}`;
+    const chunks = Math.max(1, Math.ceil(snapshot.length / CHUNK_CHARS));
+    for (let i = 0; i < chunks; i++) {
+      await this._remoteCommand(['SET', `${this.remoteKey}:g${gen}:${i}`,
+        snapshot.slice(i * CHUNK_CHARS, (i + 1) * CHUNK_CHARS)]);
+    }
+    const meta = JSON.stringify({ v: 2, gen, chunks, len: snapshot.length });
+    await this._remoteCommand(['SET', `${this.remoteKey}:meta`, meta]);
+    // Backup manifest points at the same chunks (best-effort).
+    await this._remoteCommand(['SET', `${this.remoteKey}:backup:meta`, meta])
+      .catch((err) => console.error(`[store] backup write failed: ${err.message}`));
+    const prevGen = this._remoteGen;
+    const prevChunks = this._remoteChunks || 0;
+    this._remoteGen = gen;
+    this._remoteChunks = chunks;
+    if (prevGen && prevGen !== gen) {
+      for (let i = 0; i < prevChunks; i++) {
+        this._remoteCommand(['DEL', `${this.remoteKey}:g${prevGen}:${i}`]).catch(() => {});
+      }
+    }
+  }
+
   async init() {
     if (!this.remoteEnabled) {
       this.load();
       return 'file';
     }
-    const result = await this._remoteCommand(['GET', this.remoteKey]);
-    if (result === null || result === undefined) {
-      // Main key empty: restore the boot backup before seeding anything.
+    let snapshot = await this._readChunked(`${this.remoteKey}:meta`).catch(() => null);
+    if (snapshot === null) {
+      // Legacy single-value snapshot (pre-v2.26).
+      const result = await this._remoteCommand(['GET', this.remoteKey]);
+      if (typeof result === 'string' && result) snapshot = result;
+      else if (result && typeof result === 'object') snapshot = JSON.stringify(result);
+    }
+    if (snapshot === null) {
+      // Main snapshot empty: restore the boot backup before seeding anything.
       // (An empty seed once wiped real accounts when persistence was first
       // connected after the ephemeral local disk had already been lost.)
-      const backup = await this._remoteCommand(['GET', `${this.remoteKey}:backup`])
-        .catch(() => null);
-      if (backup !== null && backup !== undefined) {
-        const parsedBackup = typeof backup === 'string'
-          ? JSON.parse(this._decryptSnapshot(backup)) : backup;
-        this.data = normalizeData(parsedBackup);
+      let backup = await this._readChunked(`${this.remoteKey}:backup:meta`).catch(() => null);
+      if (backup === null) {
+        const legacy = await this._remoteCommand(['GET', `${this.remoteKey}:backup`])
+          .catch(() => null);
+        if (typeof legacy === 'string' && legacy) backup = legacy;
+      }
+      if (backup !== null) {
+        this.data = normalizeData(JSON.parse(this._decryptSnapshot(backup)));
         if (this.data.users.length > 0) {
-          console.error('[store] main DB key empty; restored boot backup ' +
+          console.error('[store] main DB empty; restored boot backup ' +
             `(${this.data.users.length} users)`);
-          await this.save(); // rewrite main key from the backup
+          await this.save(); // rewrite main snapshot from the backup
           return 'remote-backup-restored';
         }
       }
@@ -196,35 +259,43 @@ class Store {
       await this.save();
       return 'remote-seeded';
     }
-    const parsed = typeof result === 'string' ? JSON.parse(this._decryptSnapshot(result)) : result;
-    this.data = normalizeData(parsed);
-    if (this.data.users.length > 0) {
-      // Refresh the boot backup (best-effort) so a later empty/corrupt main
-      // key can never silently wipe accounts and sessions again.
-      const snapshot = this._encryptSnapshot(JSON.stringify(this.data));
-      this._remoteCommand(['SET', `${this.remoteKey}:backup`, snapshot])
-        .catch((err) => console.error(`[store] backup write failed: ${err.message}`));
-    }
+    this.data = normalizeData(JSON.parse(this._decryptSnapshot(snapshot)));
     return 'remote';
   }
 
   async _remoteCommand(command) {
     if (typeof this._fetch !== 'function') throw new Error('fetch unavailable (Node >= 18 required)');
-    const res = await this._fetch(this.remoteUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.remoteToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(command),
-      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
-        ? AbortSignal.timeout(10000)
-        : undefined,
-    });
-    if (!res.ok) throw new Error(`Upstash REST ${command[0]} failed: HTTP ${res.status}`);
-    const json = await res.json();
-    if (json && json.error) throw new Error(`Upstash REST ${command[0]} error: ${json.error}`);
-    return json ? json.result : null;
+    let lastErr;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await this._fetch(this.remoteUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.remoteToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(command),
+          signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+            ? AbortSignal.timeout(15000)
+            : undefined,
+        });
+        if (!res.ok) {
+          const err = new Error(`Upstash REST ${command[0]} failed: HTTP ${res.status}`);
+          err.status = res.status;
+          throw err;
+        }
+        const json = await res.json();
+        if (json && json.error) throw new Error(`Upstash REST ${command[0]} error: ${json.error}`);
+        return json ? json.result : null;
+      } catch (err) {
+        lastErr = err;
+        // Retry transient network/5xx failures; a 4xx (auth, too-large)
+        // will not fix itself.
+        if (err.status && err.status < 500) throw err;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
   }
 
   async _writeFile(snapshot) {
@@ -247,17 +318,25 @@ class Store {
    * failure rejects (previous behaviour).
    */
   save() {
-    const snapshot = this._encryptSnapshot(JSON.stringify(this.data));
-    this._queue = this._queue.then(async () => {
+    // Coalesce: a save already queued (not yet writing) will snapshot the
+    // latest data when it starts, so callers can share its promise. This
+    // stops presence/read-receipt saves from each uploading the whole DB.
+    if (this._queuedSave) return this._queuedSave;
+    const run = this._queue.then(async () => {
+      this._queuedSave = null; // writing now; a new save queues behind us
+      const snapshot = this._encryptSnapshot(JSON.stringify(this.data));
       if (this.remoteEnabled) {
-        await this._remoteCommand(['SET', this.remoteKey, snapshot]);
+        await this._writeChunked(snapshot);
         await this._writeFile(snapshot).catch((err) =>
           console.error(`[store] local cache write failed (remote OK): ${err.message}`));
       } else {
         await this._writeFile(snapshot);
       }
     });
-    return this._queue;
+    this._queuedSave = run;
+    // One failed save must not poison the queue: later saves still run.
+    this._queue = run.catch(() => {});
+    return run;
   }
 
   async flush() { await this._queue; }
