@@ -682,13 +682,13 @@ function parseMedia(kind, body, limitOverride) {
 /* ---------------- routes ---------------- */
 
 async function handle(req, res) {
-  await storeReady; // no-op after boot; rejects -> 500 if remote load failed
+  await storeReady; // no-op after boot; remote failure = degraded mode, still serves
   await ensureSplusIds();
   const url = new URL(req.url, 'http://localhost');
   const route = `${req.method} ${url.pathname}`;
 
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
-  if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.26.1', store: { remote: store.remoteEnabled, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError } });
+  if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.26.2', store: { remote: store.remoteEnabled, degraded: store.remoteDegraded, initError: store.initError, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError } });
   if (route === 'GET /') return sendJson(res, 200, { ok: true, service: 'S+' });
   if (route === 'GET /privacy' || route === 'GET /privacy-policy') return sendPrivacy(res);
 
@@ -1857,8 +1857,8 @@ if (require.main === module) {
       });
     })
     .catch((err) => {
-      // Remote persistence configured but unreachable: fail closed rather
-      // than serve (and later overwrite) an empty local DB.
+      // Unexpected init failure only: Upstash failure resolves as
+      // 'remote-degraded' inside store.init() and the server still starts.
       console.error('[server] store init failed, exiting:', err);
       process.exit(1);
     });

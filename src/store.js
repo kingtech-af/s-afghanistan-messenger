@@ -115,6 +115,9 @@ class Store {
     this._queue = Promise.resolve();
     this.lastSaveOkAt = null;
     this.lastSaveError = null;
+    this.initError = null; // remote boot-load failure (e.g. Upstash HTTP 403)
+    this.remoteDegraded = false; // serving from local file; remote unread
+    this._remoteWritesBlocked = false;
     this._retryTimer = null;
 
     const url = opts.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
@@ -183,9 +186,13 @@ class Store {
   /**
    * Boot load. File mode: sync load. Remote mode: fetch the snapshot from
    * Upstash; an empty key seeds from the local file and pushes it up.
-   * Rejects if remote mode is configured but unreachable/unreadable, so the
-   * server fails closed instead of overwriting the remote DB with an
-   * empty local one. Returns 'file' | 'remote' | 'remote-seeded'.
+   * If Upstash fails (e.g. HTTP 403 quota/token), init still RESOLVES in
+   * degraded mode ('remote-degraded'): the server starts and serves from
+   * the local file/memory instead of exiting, but remote WRITES stay
+   * blocked — the unread remote DB must never be overwritten by a
+   * possibly-empty local snapshot. Fix Upstash, then restart/redeploy to
+   * reload the remote DB and resume remote saves. /health exposes
+   * initError/remoteDegraded so the cause is visible without logs.
    */
   /** Read a chunked snapshot via its manifest key; null if none/corrupt. */
   async _readChunked(metaKey) {
@@ -243,7 +250,29 @@ class Store {
       this.load();
       return 'file';
     }
-    let snapshot = await this._readChunked(`${this.remoteKey}:meta`).catch(() => null);
+    try {
+      return await this._initRemote();
+    } catch (err) {
+      // Upstash down/forbidden (403 quota or bad token, network, corrupt
+      // or undecryptable snapshot): NEVER take the whole server down.
+      // Serve from the local file, and block remote writes so this
+      // possibly-empty local state cannot overwrite the real remote DB
+      // if writes would succeed while reads do not.
+      this.remoteDegraded = true;
+      this._remoteWritesBlocked = true;
+      this.initError = String((err && err.message) || err).slice(0, 200);
+      this.lastSaveError = this.initError;
+      console.error('[store] remote init failed; starting DEGRADED from local ' +
+        `file, remote writes blocked until restart: ${this.initError}`);
+      this.load();
+      return 'remote-degraded';
+    }
+  }
+
+  async _initRemote() {
+    // Remote read errors PROPAGATE (no .catch(() => null)): treating a
+    // 403 as "empty DB" would seed/overwrite the real snapshot.
+    let snapshot = await this._readChunked(`${this.remoteKey}:meta`);
     if (snapshot === null) {
       // Legacy single-value snapshot (pre-v2.26).
       const result = await this._remoteCommand(['GET', this.remoteKey]);
@@ -254,10 +283,9 @@ class Store {
       // Main snapshot empty: restore the boot backup before seeding anything.
       // (An empty seed once wiped real accounts when persistence was first
       // connected after the ephemeral local disk had already been lost.)
-      let backup = await this._readChunked(`${this.remoteKey}:backup:meta`).catch(() => null);
+      let backup = await this._readChunked(`${this.remoteKey}:backup:meta`);
       if (backup === null) {
-        const legacy = await this._remoteCommand(['GET', `${this.remoteKey}:backup`])
-          .catch(() => null);
+        const legacy = await this._remoteCommand(['GET', `${this.remoteKey}:backup`]);
         if (typeof legacy === 'string' && legacy) backup = legacy;
       }
       if (backup !== null) {
@@ -327,9 +355,10 @@ class Store {
 
   /**
    * Persist current state; calls are serialized so writes never interleave.
-   * Remote mode: the Upstash SET is authoritative and its failure rejects;
-   * the local file write is then best-effort cache. File mode: file write
-   * failure rejects (previous behaviour).
+   * Remote mode: a failed Upstash write never rejects (user actions keep
+   * working from memory + local file, background retry); in degraded
+   * boot mode remote writes are blocked entirely (see init). File mode:
+   * file write failure rejects (previous behaviour).
    */
   save() {
     // Coalesce: a save already queued (not yet writing) will snapshot the
@@ -343,7 +372,12 @@ class Store {
       const snapshot = this._encKey ? plain
         : 'gz:v1:' + zlib.gzipSync(Buffer.from(plain, 'utf8')).toString('base64');
       if (this.remoteEnabled) {
-        try {
+        if (this._remoteWritesBlocked) {
+          // Degraded boot: remote DB was never read, so writing this
+          // local snapshot could overwrite real accounts/messages.
+          // Persist locally only until a restart loads remote cleanly.
+          this.lastSaveError = this.initError || 'remote writes blocked (degraded boot)';
+        } else try {
           await this._writeChunked(snapshot);
           this.lastSaveOkAt = Date.now();
           this.lastSaveError = null;
