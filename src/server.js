@@ -754,7 +754,7 @@ async function handle(req, res) {
 
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
   if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.28.1', messageTtlHours: MESSAGE_TTL_HOURS, counts: { users: store.data.users.length, messages: store.data.messages.length, groups: store.data.groups.length }, store: { remote: store.remoteEnabled, degraded: store.remoteDegraded, initError: store.initError, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError, snapshotBytes: store.lastSnapshotBytes, remoteWrites: store.remoteWrites, skippedSaves: store.skippedSaves } });
-  if (route === 'GET /') return sendJson(res, 200, { ok: true, service: 'S+' });
+  if (route === 'GET /') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="adoptmyapp" content="ama_2xhh9g"><title>S+</title></head><body><h1>S+</h1></body></html>'); }
   if (route === 'GET /privacy' || route === 'GET /privacy-policy') return sendPrivacy(res);
 
   // What signup options this server can actually deliver codes for, so
