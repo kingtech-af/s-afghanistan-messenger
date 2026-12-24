@@ -358,22 +358,29 @@ const isBlocked = (a, b) =>
     (x) => (x.blockerEmail === a && x.blockedEmail === b) || (x.blockerEmail === b && x.blockedEmail === a)
   );
 
-/* Throttled persistence for presence/lastSeen churn: updating lastSeen on
- * every authed request must not mean a full DB snapshot write (and, in
- * Upstash mode, a billable REST command) per request. Real mutations
- * (messages, profile, groups...) still save immediately. */
+/* Free-tier sustainability (2026-12-24): every remote save re-uploads the
+ * WHOLE gzipped DB snapshot to Upstash, so save frequency is the main
+ * bandwidth cost. Presence/lastSeen is volatile: keep it in memory only
+ * (it is written opportunistically by the next real save, and online is
+ * reset at boot anyway) — it must never trigger a snapshot upload. The
+ * old 15s presence save could upload the full DB ~5,760x/day while any
+ * phone stayed connected, which is how the 10 GB/month free bandwidth
+ * was exhausted. Non-critical mutations (read receipts, Arabzada
+ * history) coalesce into one delayed save; messages, deletions,
+ * accounts and groups still save immediately. */
 let persistTimer = null;
-function schedulePersist() {
+function schedulePersist(delayMs = 30000) {
   if (persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
     store.save().catch((err) => console.error('[store] throttled save failed', err));
-  }, 15000);
+  }, delayMs);
   if (persistTimer.unref) persistTimer.unref();
 }
 function touchLastSeen(user) {
-  user.lastSeen = Date.now();
-  schedulePersist();
+  const now = Date.now();
+  // In-memory only, updated at most once a minute per user.
+  if (!user.lastSeen || now - user.lastSeen >= 60000) user.lastSeen = now;
 }
 
 /* v2.27: 48-hour auto-delete. Expired messages are removed from memory
@@ -392,10 +399,16 @@ function pruneExpiredMessages(now = Date.now()) {
     if (typeof m.ts === 'number' && m.ts > cutoff) kept.push(m);
     else expired.push(m);
   }
-  if (!expired.length) return 0;
+  // Same sweep also drops expired sessions so the snapshot cannot grow
+  // forever with dead tokens; one save covers both prunes.
+  const sessionsBefore = store.data.sessions.length;
+  store.data.sessions = store.data.sessions.filter((x) => x.expiresAt > now);
+  const sessionsPruned = sessionsBefore - store.data.sessions.length;
+  if (!expired.length && !sessionsPruned) return 0;
   store.data.messages = kept;
   store.save().catch((err) =>
     console.error('[ttl] save after pruning failed', err));
+  if (!expired.length) return 0;
   const ids = expired.map((m) => m.id).filter(Boolean);
   const recipients = new Set();
   for (const m of expired) {
@@ -740,7 +753,7 @@ async function handle(req, res) {
   const route = `${req.method} ${url.pathname}`;
 
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
-  if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.28.0', messageTtlHours: MESSAGE_TTL_HOURS, store: { remote: store.remoteEnabled, degraded: store.remoteDegraded, initError: store.initError, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError } });
+  if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.28.1', messageTtlHours: MESSAGE_TTL_HOURS, counts: { users: store.data.users.length, messages: store.data.messages.length, groups: store.data.groups.length }, store: { remote: store.remoteEnabled, degraded: store.remoteDegraded, initError: store.initError, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError, snapshotBytes: store.lastSnapshotBytes, remoteWrites: store.remoteWrites, skippedSaves: store.skippedSaves } });
   if (route === 'GET /') return sendJson(res, 200, { ok: true, service: 'S+' });
   if (route === 'GET /privacy' || route === 'GET /privacy-policy') return sendPrivacy(res);
 
@@ -1255,7 +1268,7 @@ async function handle(req, res) {
       me.aiHistory = [...history,
         { role: 'user', content: message.slice(0, 3000) },
         { role: 'assistant', content: cleanReply.slice(0, 3000) }].slice(-12);
-      store.save().catch(() => {});
+      schedulePersist(); // Arabzada history: coalesced, not per-chat upload
       return sendJson(res, 200, { reply: cleanReply, provider });
     } catch (err) {
       console.error('[ai] ' + err.message);
@@ -1647,7 +1660,7 @@ async function handle(req, res) {
         updated++;
       }
     }
-    if (updated > 0) await store.save();
+    if (updated > 0) schedulePersist(); // receipt pushed now; save coalesced
     const receipt = {
       type: 'read',
       byEmail: me.email,
@@ -1793,8 +1806,7 @@ server.on('upgrade', (req, socket) => {
     if (!socketsByEmail.has(user.email)) socketsByEmail.set(user.email, new Set());
     socketsByEmail.get(user.email).add(conn);
     user.online = true;
-    user.lastSeen = Date.now();
-    schedulePersist();
+    user.lastSeen = Date.now(); // volatile: no snapshot save for presence
     if (!wasOnline) broadcastPresence(user); // to all, incl. the new socket
     // Snapshot: tell the new socket which of ITS contacts are online.
     for (const email of relatedEmails(user.email)) {
@@ -1817,8 +1829,7 @@ server.on('upgrade', (req, socket) => {
         const fresh = findUser(user.email); // may be gone (account deleted)
         if (fresh) {
           fresh.online = false;
-          fresh.lastSeen = Date.now();
-          schedulePersist();
+          fresh.lastSeen = Date.now(); // volatile: no snapshot save for presence
           broadcastPresence(fresh);
         }
       }

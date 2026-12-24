@@ -119,6 +119,13 @@ class Store {
     this.remoteDegraded = false; // serving from local file; remote unread
     this._remoteWritesBlocked = false;
     this._retryTimer = null;
+    // Free-tier monitoring/dedupe (2026-12-24): identical snapshots are
+    // not re-uploaded; /health exposes size + write counts so bandwidth
+    // burn is visible before the Upstash quota stops the app again.
+    this._lastSnapshotHash = null;
+    this.lastSnapshotBytes = null;
+    this.remoteWrites = 0;
+    this.skippedSaves = 0;
 
     const url = opts.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
     const token = opts.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
@@ -368,6 +375,11 @@ class Store {
     const run = this._queue.then(async () => {
       this._queuedSave = null; // writing now; a new save queues behind us
       const plain = this._encryptSnapshot(JSON.stringify(this.data));
+      const hash = crypto.createHash('sha256').update(plain).digest('hex');
+      if (!this._encKey && hash === this._lastSnapshotHash && this.lastSaveOkAt) {
+        this.skippedSaves++; // nothing changed: do not re-upload whole DB
+        return;
+      }
       // Gzip shrinks text-heavy snapshots (less Upstash bandwidth/quota).
       const snapshot = this._encKey ? plain
         : 'gz:v1:' + zlib.gzipSync(Buffer.from(plain, 'utf8')).toString('base64');
@@ -379,6 +391,9 @@ class Store {
           this.lastSaveError = this.initError || 'remote writes blocked (degraded boot)';
         } else try {
           await this._writeChunked(snapshot);
+          this._lastSnapshotHash = hash;
+          this.lastSnapshotBytes = snapshot.length;
+          this.remoteWrites++;
           this.lastSaveOkAt = Date.now();
           this.lastSaveError = null;
         } catch (err) {
@@ -399,6 +414,8 @@ class Store {
           console.error(`[store] local cache write failed: ${err.message}`));
       } else {
         await this._writeFile(plain);
+        this._lastSnapshotHash = hash;
+        this.lastSnapshotBytes = plain.length;
         this.lastSaveOkAt = Date.now();
         this.lastSaveError = null;
       }
