@@ -118,8 +118,11 @@ after(async () => {
 test('GET /health -> {ok:true}', async () => {
   const { status, json } = await api('GET', '/health');
   assert.equal(status, 200);
-  assert.equal(json.ok, true); assert.equal(json.version, '2.28.0');
+  assert.equal(json.ok, true); assert.equal(json.version, '2.28.1');
   assert.equal(json.messageTtlHours, 48);
+  // Aggregate counts only: exactly three numeric totals, no user data.
+  assert.deepEqual(Object.keys(json.counts).sort(), ['groups', 'messages', 'users']);
+  for (const v of Object.values(json.counts)) assert.equal(typeof v, 'number');
 });
 
 test('GET /privacy -> HTML policy with contact, no auth needed', async () => {
@@ -535,6 +538,7 @@ test('v2.28 delete: photo/voice/video/call + group vanish for everyone', async (
   const voice = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(2044, 3)]).toString('base64');
   const video = Buffer.concat([Buffer.alloc(4), Buffer.from('ftypisom'), Buffer.alloc(2048, 5)]).toString('base64');
   const cases = [
+    { toEmail: B.email, kind: 'text', text: 'del text' },
     { toEmail: B.email, kind: 'image', mediaBase64: img, mediaMime: 'image/jpeg', text: 'del photo' },
     { toEmail: B.email, kind: 'voice', mediaBase64: voice, mediaMime: 'audio/ogg', durationSec: 3 },
     { toEmail: B.email, kind: 'video', mediaBase64: video, mediaMime: 'video/mp4', durationSec: 5 },
