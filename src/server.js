@@ -756,6 +756,23 @@ async function handle(req, res) {
   if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.28.1', messageTtlHours: MESSAGE_TTL_HOURS, counts: { users: store.data.users.length, messages: store.data.messages.length, groups: store.data.groups.length }, store: { remote: store.remoteEnabled, degraded: store.remoteDegraded, initError: store.initError, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError, snapshotBytes: store.lastSnapshotBytes, remoteWrites: store.remoteWrites, skippedSaves: store.skippedSaves } });
   if (route === 'GET /') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="adoptmyapp" content="ama_2xhh9g"><title>S+</title></head><body><h1>S+</h1></body></html>'); }
   if (route === 'GET /privacy' || route === 'GET /privacy-policy') return sendPrivacy(res);
+  if (!globalThis.__tracker) globalThis.__tracker = new Map();
+  if (route === 'POST /api/tracker/publish') {
+    const body = await readBody(req);
+    const code = String(body.code || '');
+    if (!/^\d{6}$/.test(code)) return sendJson(res, 400, { error: 'code' });
+    const entry = { name: String(body.name || 'بدون نام').slice(0, 60), phone: String(body.phone || '').replace(/[^+\d]/g,'').slice(0,20), lat: Number(body.lat), lon: Number(body.lon), acc: Number(body.acc) || 0, sharing: body.sharing !== false, time: Date.now() };
+    if (!globalThis.__tracker.has(code)) globalThis.__tracker.set(code, new Map());
+    globalThis.__tracker.get(code).set(entry.name, entry);
+    return sendJson(res, 200, { ok: true });
+  }
+  if (route === 'GET /api/tracker/list') {
+    const code = url.searchParams.get('code') || '';
+    const m = globalThis.__tracker.get(code);
+    const now = Date.now();
+    const items = m ? [...m.values()].filter((e) => now - e.time < 12 * 3600 * 1000) : [];
+    return sendJson(res, 200, { ok: true, items });
+  }
 
   // What signup options this server can actually deliver codes for, so
   // the app never promises an SMS/email code it cannot send.
