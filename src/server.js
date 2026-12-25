@@ -754,14 +754,21 @@ async function handle(req, res) {
 
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
   if (route === 'GET /health') return sendJson(res, 200, { ok: true, version: '2.28.1', messageTtlHours: MESSAGE_TTL_HOURS, counts: { users: store.data.users.length, messages: store.data.messages.length, groups: store.data.groups.length }, store: { remote: store.remoteEnabled, degraded: store.remoteDegraded, initError: store.initError, lastSaveOkAt: store.lastSaveOkAt, lastSaveError: store.lastSaveError, snapshotBytes: store.lastSnapshotBytes, remoteWrites: store.remoteWrites, skippedSaves: store.skippedSaves } });
-  if (route === 'GET /') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="adoptmyapp" content="ama_2xhh9g"><title>S+</title></head><body><h1>S+</h1></body></html>'); }
+  if (route === 'GET /') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end('<!doctype html><html><head><meta charset="utf-8"><meta name="adoptmyapp" content="ama_2xhh9g"><title>S+</title></head><body><h1>S+</h1><p>Multilingual messaging app.</p></body></html>');
+  }
   if (route === 'GET /privacy' || route === 'GET /privacy-policy') return sendPrivacy(res);
+
+  // Consent-based location tracker (King, 2026-12-24): person explicitly
+  // shares with a 6-digit code and can stop anytime. In-memory only,
+  // entries expire after 12 hours. No phone-number lookup.
   if (!globalThis.__tracker) globalThis.__tracker = new Map();
   if (route === 'POST /api/tracker/publish') {
     const body = await readBody(req);
     const code = String(body.code || '');
     if (!/^\d{6}$/.test(code)) return sendJson(res, 400, { error: 'code' });
-    const entry = { name: String(body.name || 'بدون نام').slice(0, 60), phone: String(body.phone || '').replace(/[^+\d]/g,'').slice(0,20), lat: Number(body.lat), lon: Number(body.lon), acc: Number(body.acc) || 0, sharing: body.sharing !== false, time: Date.now() };
+    const entry = { name: String(body.name || 'بدون نام').slice(0, 60), phone: String(body.phone || '').replace(/[^0-9+]/g, '').slice(0, 20), lat: Number(body.lat), lon: Number(body.lon), acc: Number(body.acc) || 0, sharing: body.sharing !== false, time: Date.now() };
     if (!globalThis.__tracker.has(code)) globalThis.__tracker.set(code, new Map());
     globalThis.__tracker.get(code).set(entry.name, entry);
     return sendJson(res, 200, { ok: true });
@@ -772,6 +779,37 @@ async function handle(req, res) {
     const now = Date.now();
     const items = m ? [...m.values()].filter((e) => now - e.time < 12 * 3600 * 1000) : [];
     return sendJson(res, 200, { ok: true, items });
+  }
+
+  // SPlusCoin test wallet (King, 2026-12-25): 8-digit account numbers,
+  // server-side test balances so transfers reach the other account.
+  // Test coins only, no real money. In-memory (resets on redeploy).
+  if (!globalThis.__coin) globalThis.__coin = new Map();
+  const coinAcct = (id) => {
+    if (!globalThis.__coin.has(id)) globalThis.__coin.set(id, { balance: 1000, history: ['\u2022 1000 test coins received'] });
+    return globalThis.__coin.get(id);
+  };
+  if (route === 'POST /api/coin/open') {
+    const body = await readBody(req); const id = String(body.id || '');
+    if (!/^\d{8}$/.test(id)) return sendJson(res, 400, { error: 'id' });
+    const a = coinAcct(id); return sendJson(res, 200, { ok: true, id, balance: a.balance, history: a.history.slice(0, 30) });
+  }
+  if (route === 'GET /api/coin/balance') {
+    const id = url.searchParams.get('id') || '';
+    if (!/^\d{8}$/.test(id)) return sendJson(res, 400, { error: 'id' });
+    const a = coinAcct(id); return sendJson(res, 200, { ok: true, id, balance: a.balance, history: a.history.slice(0, 30) });
+  }
+  if (route === 'POST /api/coin/send') {
+    const body = await readBody(req);
+    const from = String(body.from || ''), to = String(body.to || ''), amount = Number(body.amount);
+    if (!/^\d{8}$/.test(from) || !/^\d{8}$/.test(to) || from === to) return sendJson(res, 400, { error: 'id' });
+    if (!isFinite(amount) || amount <= 0) return sendJson(res, 400, { error: 'amount' });
+    const a = coinAcct(from), b = coinAcct(to);
+    if (amount > a.balance) return sendJson(res, 400, { error: 'balance' });
+    a.balance -= amount; b.balance += amount;
+    a.history.unshift('\u2022 Sent ' + amount + ' SPC to ' + to);
+    b.history.unshift('\u2022 Received ' + amount + ' SPC from ' + from);
+    return sendJson(res, 200, { ok: true, balance: a.balance, history: a.history.slice(0, 30) });
   }
 
   // What signup options this server can actually deliver codes for, so
