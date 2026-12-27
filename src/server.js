@@ -760,6 +760,179 @@ async function handle(req, res) {
   }
   if (route === 'GET /privacy' || route === 'GET /privacy-policy') return sendPrivacy(res);
 
+  // Transparent family control (King, 2026-12-27): visible parental
+  // control for a child's phone. Pairing is explicit on the child phone,
+  // child can stop/unpair, parent then sees sharing stopped. Latest
+  // status only (no location history), small event list, in-memory only
+  // (pairing resets on server redeploy/restart; S+ store untouched).
+  // No messages, calls, searches, passwords or hidden mode.
+  if (!globalThis.__family) globalThis.__family = new Map();
+  if (url.pathname.startsWith('/api/family/')) {
+    const famHash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+    const famToken = () => crypto.randomBytes(32).toString('hex');
+    const famCode = () => {
+      const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let c = '';
+      const b = crypto.randomBytes(8);
+      for (let i = 0; i < 8; i++) c += abc[b[i] % abc.length];
+      return c.slice(0, 4) + '-' + c.slice(4);
+    };
+    const famClean = (v, n) => String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, n);
+    const famBearer = () => {
+      const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
+      return m ? m[1].trim() : '';
+    };
+    const famByToken = (role) => {
+      const h = famHash(famBearer());
+      for (const f of globalThis.__family.values()) {
+        if (role === 'parent' && f.parentHash === h) return f;
+        if (role === 'child' && f.childHash && f.childHash === h) return f;
+      }
+      return null;
+    };
+    const famEvent = (f, type, text) => {
+      f.events.unshift({ type, text: famClean(text, 160), time: Date.now() });
+      f.events = f.events.slice(0, 30);
+    };
+    const famPublic = (f) => ({
+      familyId: f.id,
+      childName: f.childName || null,
+      paired: !!f.childHash,
+      sharing: !!f.sharing,
+      stoppedAt: f.stoppedAt || null,
+      lastSeen: f.status ? f.status.time : null,
+      online: !!(f.sharing && f.status && Date.now() - f.status.time < 3 * 60 * 1000),
+      status: f.status || null,
+      rules: f.rules,
+      events: f.events,
+      pairingExpiresAt: f.pairingExpiresAt || null,
+    });
+    // Expire families idle > 30 days.
+    for (const [id, f] of globalThis.__family) {
+      if (Date.now() - f.updatedAt > 30 * 24 * 3600 * 1000) globalThis.__family.delete(id);
+    }
+
+    if (route === 'POST /api/family/create') {
+      if (globalThis.__family.size > 5000) return fail(res, 429, 'busy');
+      const parentToken = famToken();
+      const code = famCode();
+      const f = {
+        id: crypto.randomBytes(8).toString('hex'),
+        parentHash: famHash(parentToken), childHash: null,
+        pairingHash: famHash(code.replace('-', '')),
+        pairingExpiresAt: Date.now() + 30 * 60 * 1000,
+        childName: null, sharing: false, stoppedAt: null, status: null,
+        rules: { bedtimeStart: '21:30', bedtimeEnd: '07:00', dailyLimitMinutes: 0, blockedApps: [], message: '' },
+        events: [], knownPackages: null, createdAt: Date.now(), updatedAt: Date.now(),
+      };
+      globalThis.__family.set(f.id, f);
+      return sendJson(res, 201, { ok: true, familyId: f.id, parentToken, pairingCode: code, pairingExpiresAt: f.pairingExpiresAt });
+    }
+    if (route === 'POST /api/family/code') {
+      const f = famByToken('parent');
+      if (!f) return fail(res, 401, 'unauthorized');
+      const code = famCode();
+      f.pairingHash = famHash(code.replace('-', ''));
+      f.pairingExpiresAt = Date.now() + 30 * 60 * 1000;
+      f.updatedAt = Date.now();
+      return sendJson(res, 200, { ok: true, pairingCode: code, pairingExpiresAt: f.pairingExpiresAt });
+    }
+    if (route === 'POST /api/family/pair') {
+      const body = await readBody(req);
+      const code = String(body.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const childName = famClean(body.childName, 60);
+      if (code.length !== 8 || !childName) return fail(res, 400, 'code-or-name');
+      const h = famHash(code);
+      let found = null;
+      for (const f of globalThis.__family.values()) {
+        if (f.pairingHash === h && f.pairingExpiresAt > Date.now()) { found = f; break; }
+      }
+      if (!found) return fail(res, 401, 'bad-or-expired-code');
+      const childToken = famToken();
+      found.childHash = famHash(childToken);
+      found.childName = childName;
+      found.sharing = true;
+      found.stoppedAt = null;
+      found.pairingHash = null; // single use
+      found.pairingExpiresAt = null;
+      found.knownPackages = null;
+      found.updatedAt = Date.now();
+      famEvent(found, 'paired', 'تلفن پسر وصل شد');
+      return sendJson(res, 200, { ok: true, familyId: found.id, childToken, rules: found.rules });
+    }
+    if (route === 'POST /api/family/status') {
+      const f = famByToken('child');
+      if (!f) return fail(res, 401, 'unauthorized');
+      const body = await readBody(req);
+      const num = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
+      const usage = (Array.isArray(body.usage) ? body.usage : []).slice(0, 15).map((u) => ({
+        label: famClean(u && u.label, 60), pkg: famClean(u && u.pkg, 120),
+        minutes: Math.max(0, Math.min(1440, Math.round(Number(u && u.minutes) || 0))),
+      })).filter((u) => u.pkg);
+      const apps = (Array.isArray(body.apps) ? body.apps : []).slice(0, 120).map((a) => ({
+        label: famClean(a && a.label, 60), pkg: famClean(a && a.pkg, 120),
+      })).filter((a) => a.pkg);
+      if (f.knownPackages && apps.length) {
+        for (const a of apps) {
+          if (!f.knownPackages.has(a.pkg)) famEvent(f, 'new-app', 'اپ تازه نصب شد: ' + (a.label || a.pkg));
+        }
+      }
+      if (apps.length) f.knownPackages = new Set(apps.map((a) => a.pkg));
+      f.status = {
+        time: Date.now(),
+        battery: num(body.battery, 0, 100),
+        charging: body.charging === true,
+        model: famClean(body.model, 60),
+        lat: num(body.lat, -90, 90), lon: num(body.lon, -180, 180),
+        acc: num(body.acc, 0, 100000), locTime: num(body.locTime, 0, Date.now() + 60000),
+        usage, apps,
+        usageGranted: body.usageGranted === true,
+        totalMinutesToday: Math.max(0, Math.min(1440, Math.round(Number(body.totalMinutesToday) || 0))),
+      };
+      f.sharing = true;
+      f.updatedAt = Date.now();
+      return sendJson(res, 200, { ok: true, rules: f.rules });
+    }
+    if (route === 'GET /api/family/parent') {
+      const f = famByToken('parent');
+      if (!f) return fail(res, 401, 'unauthorized');
+      return sendJson(res, 200, { ok: true, family: famPublic(f) });
+    }
+    if (route === 'POST /api/family/rules') {
+      const f = famByToken('parent');
+      if (!f) return fail(res, 401, 'unauthorized');
+      const body = await readBody(req);
+      const time = (v, dflt) => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v || '')) ? String(v) : dflt;
+      f.rules = {
+        bedtimeStart: time(body.bedtimeStart, f.rules.bedtimeStart),
+        bedtimeEnd: time(body.bedtimeEnd, f.rules.bedtimeEnd),
+        dailyLimitMinutes: Math.max(0, Math.min(1440, Math.round(Number(body.dailyLimitMinutes) || 0))),
+        blockedApps: (Array.isArray(body.blockedApps) ? body.blockedApps : [])
+          .map((p) => famClean(p, 120)).filter((p) => /^[A-Za-z0-9_.]+$/.test(p)).slice(0, 60),
+        message: famClean(body.message, 200),
+      };
+      f.updatedAt = Date.now();
+      famEvent(f, 'rules', 'قانون‌های پدر به‌روز شد');
+      return sendJson(res, 200, { ok: true, rules: f.rules });
+    }
+    if (route === 'GET /api/family/rules') {
+      const f = famByToken('child');
+      if (!f) return fail(res, 401, 'unauthorized');
+      return sendJson(res, 200, { ok: true, rules: f.rules, sharing: f.sharing });
+    }
+    if (route === 'POST /api/family/stop') {
+      const f = famByToken('child');
+      if (!f) return fail(res, 401, 'unauthorized');
+      f.sharing = false;
+      f.stoppedAt = Date.now();
+      f.childHash = null; // token revoked; re-pair needs a fresh code
+      f.updatedAt = Date.now();
+      famEvent(f, 'stopped', 'اشتراک‌گذاری از تلفن پسر متوقف شد');
+      return sendJson(res, 200, { ok: true });
+    }
+    return fail(res, 404, 'not-found');
+  }
+
   // Consent-based location tracker (King, 2026-12-24): person explicitly
   // shares with a 6-digit code and can stop anytime. In-memory only,
   // entries expire after 12 hours. No phone-number lookup.
