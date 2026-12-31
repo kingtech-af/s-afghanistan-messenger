@@ -933,6 +933,327 @@ async function handle(req, res) {
     return fail(res, 404, 'not-found');
   }
 
+  // Amora dating app (King, 2026-12-31): SEPARATE from S+ messaging.
+  // Adults only (18+ enforced at signup), email+password (scrypt via
+  // hashPassword), hashed session tokens, like/pass -> mutual match,
+  // chat only between matches, block/report. No fake profiles.
+  // Persistence: own namespaced Upstash key `dating:db:v1` when the same
+  // UPSTASH env vars are configured (never reads/writes the S+ snapshot
+  // key); otherwise in-memory only (accounts reset on restart). If the
+  // remote load fails, remote writes stay blocked so a possibly-empty
+  // memory state can never overwrite the real dating DB.
+  if (url.pathname.startsWith('/api/dating/')) {
+    if (!globalThis.__dating) {
+      globalThis.__dating = {
+        users: [], likes: [], passes: [], blocks: [], reports: [],
+        messages: [], sessions: [],
+        loaded: false, loadPromise: null, remoteBlocked: false, saveTimer: null,
+      };
+    }
+    const D = globalThis.__dating;
+    const dClean = (v, n) => String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, n);
+    const dRedisUrl = String(process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+    const dRedisToken = String(process.env.UPSTASH_REDIS_REST_TOKEN || '');
+    const dRedisKey = process.env.DATING_REDIS_KEY || 'dating:db:v1';
+    const dRemote = Boolean(dRedisUrl && dRedisToken);
+    const dCmd = async (command) => {
+      const r = await fetch(dRedisUrl, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${dRedisToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(command),
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+      });
+      if (!r.ok) throw new Error(`dating redis HTTP ${r.status}`);
+      const j = await r.json();
+      if (j && j.error) throw new Error(`dating redis: ${j.error}`);
+      return j ? j.result : null;
+    };
+    if (!D.loaded) {
+      if (!D.loadPromise) {
+        D.loadPromise = (async () => {
+          if (dRemote) {
+            try {
+              const raw = await dCmd(['GET', dRedisKey]);
+              if (typeof raw === 'string' && raw) {
+                const parsed = JSON.parse(raw);
+                for (const k of ['users', 'likes', 'passes', 'blocks', 'reports', 'messages', 'sessions']) {
+                  if (Array.isArray(parsed[k])) D[k] = parsed[k];
+                }
+              }
+            } catch (err) {
+              D.remoteBlocked = true;
+              console.error('[dating] remote load failed, writes blocked:', err.message);
+            }
+          }
+          D.loaded = true;
+        })();
+      }
+      await D.loadPromise;
+    }
+    const dSave = () => {
+      if (!dRemote || D.remoteBlocked || D.saveTimer) return;
+      D.saveTimer = setTimeout(async () => {
+        D.saveTimer = null;
+        try {
+          const snap = JSON.stringify({
+            users: D.users, likes: D.likes, passes: D.passes, blocks: D.blocks,
+            reports: D.reports.slice(-500), messages: D.messages.slice(-5000),
+            sessions: D.sessions.filter((s) => s.expiresAt > Date.now()),
+          });
+          if (snap.length > 8 * 1024 * 1024) { console.error('[dating] snapshot too large, not saved'); return; }
+          await dCmd(['SET', dRedisKey, snap]);
+        } catch (err) { console.error('[dating] save failed:', err.message); }
+      }, 3000);
+      if (D.saveTimer.unref) D.saveTimer.unref();
+    };
+    const dPublic = (u) => ({
+      id: u.id, name: u.name, age: u.age, gender: u.gender,
+      lookingFor: u.lookingFor, city: u.city, country: u.country,
+      bio: u.bio, interests: u.interests,
+      photoBase64: u.photoBase64 || null,
+      photoMime: u.photoBase64 ? (u.photoMime || 'image/jpeg') : null,
+      lang: u.lang, createdAt: u.createdAt,
+    });
+    const dBearer = () => {
+      const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
+      return m ? m[1].trim() : '';
+    };
+    const dMe = () => {
+      const h = tokenHash(dBearer());
+      const s = D.sessions.find((x) => x.tokenHash === h && x.expiresAt > Date.now());
+      return s ? D.users.find((u) => u.id === s.userId) || null : null;
+    };
+    const dIssue = (u) => {
+      const token = crypto.randomBytes(32).toString('base64url');
+      D.sessions = D.sessions.filter((x) => x.expiresAt > Date.now());
+      const mine = D.sessions.filter((x) => x.userId === u.id);
+      if (mine.length >= 5) {
+        const drop = new Set(mine.slice(0, mine.length - 4));
+        D.sessions = D.sessions.filter((x) => !drop.has(x));
+      }
+      D.sessions.push({ tokenHash: tokenHash(token), userId: u.id, expiresAt: Date.now() + 30 * 24 * 3600 * 1000 });
+      dSave();
+      return token;
+    };
+    const dBlocked = (a, b) => D.blocks.some((x) =>
+      (x.blockerId === a && x.blockedId === b) || (x.blockerId === b && x.blockedId === a));
+    const dMatched = (a, b) =>
+      D.likes.some((x) => x.fromId === a && x.toId === b) &&
+      D.likes.some((x) => x.fromId === b && x.toId === a) && !dBlocked(a, b);
+    const dAge = (body) => {
+      if (body.dob) {
+        const d = new Date(String(body.dob));
+        if (Number.isNaN(d.getTime())) return null;
+        const now = new Date();
+        let age = now.getUTCFullYear() - d.getUTCFullYear();
+        const m = now.getUTCMonth() - d.getUTCMonth();
+        if (m < 0 || (m === 0 && now.getUTCDate() < d.getUTCDate())) age--;
+        return age;
+      }
+      const a = Math.round(Number(body.age));
+      return Number.isFinite(a) ? a : null;
+    };
+    const dProfileFields = (body, base) => {
+      const genders = ['female', 'male', 'other'];
+      const looking = ['female', 'male', 'everyone'];
+      const langs = ['en', 'ar', 'es', 'pt', 'tr'];
+      const out = { ...(base || {}) };
+      if (body.name !== undefined) out.name = dClean(body.name, 60);
+      if (body.gender !== undefined) out.gender = genders.includes(body.gender) ? body.gender : null;
+      if (body.lookingFor !== undefined) out.lookingFor = looking.includes(body.lookingFor) ? body.lookingFor : null;
+      if (body.city !== undefined) out.city = dClean(body.city, 80);
+      if (body.country !== undefined) out.country = dClean(body.country, 80);
+      if (body.bio !== undefined) out.bio = dClean(body.bio, 500);
+      if (body.lang !== undefined) out.lang = langs.includes(body.lang) ? body.lang : 'en';
+      if (body.interests !== undefined) {
+        out.interests = (Array.isArray(body.interests) ? body.interests : String(body.interests || '').split(','))
+          .map((x) => dClean(x, 40)).filter(Boolean).slice(0, 10);
+      }
+      if (body.photoBase64 !== undefined) {
+        if (!body.photoBase64) { out.photoBase64 = null; out.photoMime = null; }
+        else {
+          const parsed = parseMedia('image', { mediaBase64: body.photoBase64, mediaMime: body.photoMime || 'image/jpeg' }, 150 * 1024);
+          if (parsed.error) return { error: parsed.error };
+          out.photoBase64 = parsed.mediaBase64; out.photoMime = parsed.mediaMime;
+        }
+      }
+      return out;
+    };
+
+    if (route === 'POST /api/dating/register') {
+      if (rateLimited(`dating-auth:${clientIp(req)}`, 30, 15 * 60 * 1000)) return fail(res, 429, 'rate-limited');
+      const body = await readBody(req);
+      const email = normEmail(body.email);
+      const password = typeof body.password === 'string' ? body.password : '';
+      if (!EMAIL_RE.test(email)) return fail(res, 400, 'bad-email');
+      if (password.length < 8 || password.length > 200) return fail(res, 400, 'weak-password');
+      if (body.adultConfirm !== true) return fail(res, 400, 'adult-confirm-required');
+      const age = dAge(body);
+      if (age === null || age < 18) return fail(res, 403, 'adults-only');
+      if (age > 99) return fail(res, 400, 'bad-age');
+      if (D.users.some((u) => u.email === email)) return fail(res, 409, 'email-taken');
+      if (D.users.length >= 2000) return fail(res, 429, 'busy');
+      const fields = dProfileFields(body, { bio: '', interests: [], city: '', country: '', lang: 'en', photoBase64: null, photoMime: null });
+      if (fields.error) return fail(res, 400, fields.error);
+      if (!fields.name || !fields.gender || !fields.lookingFor) return fail(res, 400, 'profile-incomplete');
+      const user = {
+        id: crypto.randomUUID(), email, age,
+        passwordHash: await hashPassword(password),
+        ...fields, createdAt: Date.now(), updatedAt: Date.now(),
+      };
+      D.users.push(user);
+      const token = dIssue(user);
+      dSave();
+      return sendJson(res, 201, { ok: true, token, user: { ...dPublic(user), email } });
+    }
+    if (route === 'POST /api/dating/login') {
+      if (rateLimited(`dating-auth:${clientIp(req)}`, 30, 15 * 60 * 1000)) return fail(res, 429, 'rate-limited');
+      const body = await readBody(req);
+      const email = normEmail(body.email);
+      const password = typeof body.password === 'string' ? body.password : '';
+      const user = D.users.find((u) => u.email === email);
+      const ok = user
+        ? await verifyPassword(password, user.passwordHash)
+        : await verifyPassword(password, `${'00'.repeat(16)}:${'00'.repeat(64)}`);
+      if (!user || !ok) return fail(res, 401, 'bad-credentials');
+      const token = dIssue(user);
+      return sendJson(res, 200, { ok: true, token, user: { ...dPublic(user), email } });
+    }
+    const me = dMe();
+    if (!me) return fail(res, 401, 'unauthorized');
+
+    if (route === 'GET /api/dating/me') {
+      return sendJson(res, 200, { ok: true, user: { ...dPublic(me), email: me.email } });
+    }
+    if (route === 'POST /api/dating/profile') {
+      const body = await readBody(req);
+      if (body.age !== undefined || body.dob !== undefined) {
+        const age = dAge(body);
+        if (age === null || age < 18 || age > 99) return fail(res, 403, 'adults-only');
+        me.age = age;
+      }
+      const fields = dProfileFields(body, me);
+      if (fields.error) return fail(res, 400, fields.error);
+      if (!fields.name || !fields.gender || !fields.lookingFor) return fail(res, 400, 'profile-incomplete');
+      Object.assign(me, fields, { updatedAt: Date.now() });
+      dSave();
+      return sendJson(res, 200, { ok: true, user: { ...dPublic(me), email: me.email } });
+    }
+    if (route === 'GET /api/dating/discover') {
+      const swiped = new Set([
+        ...D.likes.filter((x) => x.fromId === me.id).map((x) => x.toId),
+        ...D.passes.filter((x) => x.fromId === me.id).map((x) => x.toId),
+      ]);
+      const profiles = D.users
+        .filter((u) => u.id !== me.id && !swiped.has(u.id) && !dBlocked(me.id, u.id))
+        .filter((u) => me.lookingFor === 'everyone' || u.gender === me.lookingFor || u.gender === 'other')
+        .filter((u) => u.lookingFor === 'everyone' || u.lookingFor === me.gender || me.gender === 'other')
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, 50)
+        .map(dPublic);
+      return sendJson(res, 200, { ok: true, profiles });
+    }
+    if (route === 'POST /api/dating/swipe') {
+      if (rateLimited(`dating-swipe:${me.id}`, 300, 60 * 60 * 1000)) return fail(res, 429, 'rate-limited');
+      const body = await readBody(req);
+      const target = D.users.find((u) => u.id === String(body.userId || ''));
+      if (!target || target.id === me.id) return fail(res, 404, 'user-not-found');
+      if (dBlocked(me.id, target.id)) return fail(res, 403, 'blocked');
+      if (body.action === 'like') {
+        if (!D.likes.some((x) => x.fromId === me.id && x.toId === target.id)) {
+          D.likes.push({ fromId: me.id, toId: target.id, time: Date.now() });
+        }
+        D.passes = D.passes.filter((x) => !(x.fromId === me.id && x.toId === target.id));
+      } else if (body.action === 'pass') {
+        if (!D.passes.some((x) => x.fromId === me.id && x.toId === target.id)) {
+          D.passes.push({ fromId: me.id, toId: target.id, time: Date.now() });
+        }
+      } else return fail(res, 400, 'bad-action');
+      dSave();
+      return sendJson(res, 200, { ok: true, match: dMatched(me.id, target.id) });
+    }
+    if (route === 'GET /api/dating/matches') {
+      const matches = D.users
+        .filter((u) => u.id !== me.id && dMatched(me.id, u.id))
+        .map((u) => {
+          const msgs = D.messages.filter((m) =>
+            (m.fromId === me.id && m.toId === u.id) || (m.fromId === u.id && m.toId === me.id));
+          const last = msgs.length ? msgs[msgs.length - 1] : null;
+          return { user: dPublic(u), lastMessage: last ? { text: last.text, time: last.time, fromMe: last.fromId === me.id } : null };
+        })
+        .sort((a, b) => ((b.lastMessage || {}).time || 0) - ((a.lastMessage || {}).time || 0));
+      return sendJson(res, 200, { ok: true, matches });
+    }
+    if (route === 'GET /api/dating/messages') {
+      const otherId = url.searchParams.get('userId') || '';
+      const other = D.users.find((u) => u.id === otherId);
+      if (!other) return fail(res, 404, 'user-not-found');
+      if (!dMatched(me.id, other.id)) return fail(res, 403, 'not-matched');
+      const messages = D.messages
+        .filter((m) => (m.fromId === me.id && m.toId === other.id) || (m.fromId === other.id && m.toId === me.id))
+        .slice(-200)
+        .map((m) => ({ id: m.id, fromMe: m.fromId === me.id, text: m.text, time: m.time }));
+      return sendJson(res, 200, { ok: true, messages });
+    }
+    if (route === 'POST /api/dating/messages') {
+      if (rateLimited(`dating-msg:${me.id}`, 120, 60 * 1000)) return fail(res, 429, 'rate-limited');
+      const body = await readBody(req);
+      const other = D.users.find((u) => u.id === String(body.userId || ''));
+      if (!other) return fail(res, 404, 'user-not-found');
+      if (!dMatched(me.id, other.id)) return fail(res, 403, 'not-matched');
+      const text = dClean(body.text, 2000);
+      if (!text) return fail(res, 400, 'empty-message');
+      const msg = { id: crypto.randomUUID(), fromId: me.id, toId: other.id, text, time: Date.now() };
+      D.messages.push(msg);
+      if (D.messages.length > 20000) D.messages = D.messages.slice(-20000);
+      dSave();
+      return sendJson(res, 201, { ok: true, message: { id: msg.id, fromMe: true, text, time: msg.time } });
+    }
+    if (route === 'POST /api/dating/block') {
+      const body = await readBody(req);
+      const other = D.users.find((u) => u.id === String(body.userId || ''));
+      if (!other || other.id === me.id) return fail(res, 404, 'user-not-found');
+      if (!D.blocks.some((x) => x.blockerId === me.id && x.blockedId === other.id)) {
+        D.blocks.push({ blockerId: me.id, blockedId: other.id, time: Date.now() });
+      }
+      dSave();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (route === 'POST /api/dating/report') {
+      if (rateLimited(`dating-report:${me.id}`, 30, 60 * 60 * 1000)) return fail(res, 429, 'rate-limited');
+      const body = await readBody(req);
+      const other = D.users.find((u) => u.id === String(body.userId || ''));
+      if (!other || other.id === me.id) return fail(res, 404, 'user-not-found');
+      D.reports.push({
+        id: crypto.randomUUID(), reporterId: me.id, reportedId: other.id,
+        reason: dClean(body.reason, 500), time: Date.now(),
+      });
+      if (body.block === true &&
+          !D.blocks.some((x) => x.blockerId === me.id && x.blockedId === other.id)) {
+        D.blocks.push({ blockerId: me.id, blockedId: other.id, time: Date.now() });
+      }
+      dSave();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (route === 'POST /api/dating/logout') {
+      const h = tokenHash(dBearer());
+      D.sessions = D.sessions.filter((x) => x.tokenHash !== h);
+      dSave();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (route === 'POST /api/dating/delete-account') {
+      D.users = D.users.filter((u) => u.id !== me.id);
+      D.likes = D.likes.filter((x) => x.fromId !== me.id && x.toId !== me.id);
+      D.passes = D.passes.filter((x) => x.fromId !== me.id && x.toId !== me.id);
+      D.blocks = D.blocks.filter((x) => x.blockerId !== me.id && x.blockedId !== me.id);
+      D.messages = D.messages.filter((m) => m.fromId !== me.id && m.toId !== me.id);
+      D.sessions = D.sessions.filter((x) => x.userId !== me.id);
+      dSave();
+      return sendJson(res, 200, { ok: true });
+    }
+    return fail(res, 404, 'not-found');
+  }
+
   // Consent-based location tracker (King, 2026-12-24): person explicitly
   // shares with a 6-digit code and can stop anytime. In-memory only,
   // entries expire after 12 hours. No phone-number lookup.
