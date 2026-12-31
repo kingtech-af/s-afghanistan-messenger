@@ -1249,7 +1249,7 @@ async function handle(req, res) {
         ...D.passes.filter((x) => x.fromId === me.id).map((x) => x.toId),
       ]);
       const profiles = D.users
-        .filter((u) => u.id !== me.id && !swiped.has(u.id) && !dBlocked(me.id, u.id))
+        .filter((u) => u.id !== me.id && !/@(example\.com|test\.example)$/.test(u.email || '') && !swiped.has(u.id) && !dBlocked(me.id, u.id))
         .filter((u) => me.lookingFor === 'everyone' || u.gender === me.lookingFor || u.gender === 'other')
         .filter((u) => u.lookingFor === 'everyone' || u.lookingFor === me.gender || me.gender === 'other')
         .sort((a, b) => b.createdAt - a.createdAt)
@@ -1278,7 +1278,7 @@ async function handle(req, res) {
     }
     if (route === 'GET /api/dating/matches') {
       const matches = D.users
-        .filter((u) => u.id !== me.id && dMatched(me.id, u.id))
+        .filter((u) => u.id !== me.id && !/@(example\.com|test\.example)$/.test(u.email || '') && dMatched(me.id, u.id))
         .map((u) => {
           const msgs = D.messages.filter((m) =>
             (m.fromId === me.id && m.toId === u.id) || (m.fromId === u.id && m.toId === me.id));
