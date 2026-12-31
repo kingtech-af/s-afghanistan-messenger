@@ -946,7 +946,7 @@ async function handle(req, res) {
     if (!globalThis.__dating) {
       globalThis.__dating = {
         users: [], likes: [], passes: [], blocks: [], reports: [],
-        messages: [], sessions: [],
+        messages: [], sessions: [], calls: [],
         loaded: false, loadPromise: null, remoteBlocked: false, saveTimer: null,
       };
     }
@@ -1040,6 +1040,55 @@ async function handle(req, res) {
     const dMatched = (a, b) =>
       D.likes.some((x) => x.fromId === a && x.toId === b) &&
       D.likes.some((x) => x.fromId === b && x.toId === a) && !dBlocked(a, b);
+    // Amora Premium (King, 2026-12-31): $5/month via PayPal. Discover/
+    // like/match free; SENDING chat and STARTING a voice call need premium
+    // (receiver can read/answer free so matches are not dead). PayPal is
+    // not available in Afghanistan; King plans Dubai (UAE eligible), so
+    // checkout activates only when PAYPAL_CLIENT_ID/SECRET/PLAN_ID env are
+    // set. Until then paywall says payment is not active; no fake unlock.
+    const dPremium = (u) => Boolean(u && u.premiumUntil && u.premiumUntil > Date.now());
+    const dPaypal = () => {
+      const id = String(process.env.PAYPAL_CLIENT_ID || '');
+      const secret = String(process.env.PAYPAL_CLIENT_SECRET || '');
+      const plan = String(process.env.PAYPAL_PLAN_ID || '');
+      const live = String(process.env.PAYPAL_ENV || 'sandbox').toLowerCase() === 'live';
+      return { configured: Boolean(id && secret && plan), id, secret, plan,
+        base: live ? 'https://api-m.paypal.com' : 'https://api-m.sandbox.paypal.com',
+        webhookId: String(process.env.PAYPAL_WEBHOOK_ID || '') };
+    };
+    const dPaypalToken = async (pp) => {
+      const r = await fetch(`${pp.base}/v1/oauth2/token`, {
+        method: 'POST',
+        headers: { Authorization: 'Basic ' + Buffer.from(`${pp.id}:${pp.secret}`).toString('base64'),
+          'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'grant_type=client_credentials',
+        signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined,
+      });
+      if (!r.ok) throw new Error(`paypal auth ${r.status}`);
+      const j = await r.json();
+      return j.access_token;
+    };
+    const dGrantPremium = (u, untilMs, subId) => {
+      u.premiumUntil = Math.max(u.premiumUntil || 0, untilMs || (Date.now() + 30 * 24 * 3600 * 1000));
+      if (subId) u.paypalSubscriptionId = subId;
+      u.updatedAt = Date.now();
+      dSave();
+    };
+    // Test-only premium: emails listed in DATING_TEST_PREMIUM_EMAILS env
+    // (unset in production) get premium on register/login. No in-app code.
+    const dTestPremium = (u) => {
+      const list = String(process.env.DATING_TEST_PREMIUM_EMAILS || '')
+        .split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+      if (list.includes(u.email)) dGrantPremium(u, Date.now() + 30 * 24 * 3600 * 1000, null);
+    };
+    const dSelf = (u) => ({ ...dPublic(u), email: u.email,
+      premium: dPremium(u), premiumUntil: u.premiumUntil || null });
+    const dCleanCalls = () => {
+      const now = Date.now();
+      D.calls = (D.calls || []).filter((c) =>
+        (c.status === 'ringing' && now - c.createdAt < 90 * 1000) ||
+        (c.status === 'active' && now - c.createdAt < 2 * 3600 * 1000));
+    };
     const dAge = (body) => {
       if (body.dob) {
         const d = new Date(String(body.dob));
@@ -1080,6 +1129,59 @@ async function handle(req, res) {
       return out;
     };
 
+    if (route === 'GET /api/dating/paypal/return') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">'
+        + '<body style="font-family:sans-serif;text-align:center;padding:40px">'
+        + '<h2>\u2764 Amora Premium</h2><p>Return to the Amora app and tap '
+        + '\u201cI paid \u2014 check\u201d to activate your subscription.</p></body>');
+    }
+    if (route === 'POST /api/dating/paypal/webhook') {
+      const pp = dPaypal();
+      if (!pp.configured) return fail(res, 503, 'payment-not-active');
+      const body = await readBody(req);
+      try {
+        if (pp.webhookId) {
+          const tok = await dPaypalToken(pp);
+          const vr = await fetch(`${pp.base}/v1/notifications/verify-webhook-signature`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              auth_algo: req.headers['paypal-auth-algo'],
+              cert_url: req.headers['paypal-cert-url'],
+              transmission_id: req.headers['paypal-transmission-id'],
+              transmission_sig: req.headers['paypal-transmission-sig'],
+              transmission_time: req.headers['paypal-transmission-time'],
+              webhook_id: pp.webhookId, webhook_event: body,
+            }),
+            signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined,
+          });
+          const vj = await vr.json().catch(() => ({}));
+          if (!vr.ok || vj.verification_status !== 'SUCCESS') return fail(res, 400, 'bad-signature');
+        }
+        const type = String(body.event_type || '');
+        const resource = body.resource || {};
+        const subId = resource.id || resource.billing_agreement_id || '';
+        const user = D.users.find((u) => u.paypalSubscriptionId === subId)
+          || D.users.find((u) => u.id === resource.custom_id);
+        if (user) {
+          if (type === 'BILLING.SUBSCRIPTION.ACTIVATED' || type === 'PAYMENT.SALE.COMPLETED') {
+            const next = resource.billing_info && resource.billing_info.next_billing_time
+              ? Date.parse(resource.billing_info.next_billing_time) : NaN;
+            dGrantPremium(user, Number.isFinite(next) ? next : Date.now() + 30 * 24 * 3600 * 1000, subId);
+          } else if (['BILLING.SUBSCRIPTION.CANCELLED', 'BILLING.SUBSCRIPTION.SUSPENDED',
+              'BILLING.SUBSCRIPTION.EXPIRED'].includes(type)) {
+            // Keep access until already-paid period ends; stop renewals.
+            user.paypalSubscriptionId = subId || user.paypalSubscriptionId;
+            dSave();
+          }
+        }
+        return sendJson(res, 200, { ok: true });
+      } catch (err) {
+        console.error('[dating] paypal webhook failed:', err.message);
+        return fail(res, 502, 'paypal-error');
+      }
+    }
     if (route === 'POST /api/dating/register') {
       if (rateLimited(`dating-auth:${clientIp(req)}`, 30, 15 * 60 * 1000)) return fail(res, 429, 'rate-limited');
       const body = await readBody(req);
@@ -1102,9 +1204,10 @@ async function handle(req, res) {
         ...fields, createdAt: Date.now(), updatedAt: Date.now(),
       };
       D.users.push(user);
+      dTestPremium(user);
       const token = dIssue(user);
       dSave();
-      return sendJson(res, 201, { ok: true, token, user: { ...dPublic(user), email } });
+      return sendJson(res, 201, { ok: true, token, user: dSelf(user) });
     }
     if (route === 'POST /api/dating/login') {
       if (rateLimited(`dating-auth:${clientIp(req)}`, 30, 15 * 60 * 1000)) return fail(res, 429, 'rate-limited');
@@ -1116,14 +1219,15 @@ async function handle(req, res) {
         ? await verifyPassword(password, user.passwordHash)
         : await verifyPassword(password, `${'00'.repeat(16)}:${'00'.repeat(64)}`);
       if (!user || !ok) return fail(res, 401, 'bad-credentials');
+      dTestPremium(user);
       const token = dIssue(user);
-      return sendJson(res, 200, { ok: true, token, user: { ...dPublic(user), email } });
+      return sendJson(res, 200, { ok: true, token, user: dSelf(user) });
     }
     const me = dMe();
     if (!me) return fail(res, 401, 'unauthorized');
 
     if (route === 'GET /api/dating/me') {
-      return sendJson(res, 200, { ok: true, user: { ...dPublic(me), email: me.email } });
+      return sendJson(res, 200, { ok: true, user: dSelf(me) });
     }
     if (route === 'POST /api/dating/profile') {
       const body = await readBody(req);
@@ -1137,7 +1241,7 @@ async function handle(req, res) {
       if (!fields.name || !fields.gender || !fields.lookingFor) return fail(res, 400, 'profile-incomplete');
       Object.assign(me, fields, { updatedAt: Date.now() });
       dSave();
-      return sendJson(res, 200, { ok: true, user: { ...dPublic(me), email: me.email } });
+      return sendJson(res, 200, { ok: true, user: dSelf(me) });
     }
     if (route === 'GET /api/dating/discover') {
       const swiped = new Set([
@@ -1201,6 +1305,7 @@ async function handle(req, res) {
       const other = D.users.find((u) => u.id === String(body.userId || ''));
       if (!other) return fail(res, 404, 'user-not-found');
       if (!dMatched(me.id, other.id)) return fail(res, 403, 'not-matched');
+      if (!dPremium(me)) return fail(res, 402, 'premium-required');
       const text = dClean(body.text, 2000);
       if (!text) return fail(res, 400, 'empty-message');
       const msg = { id: crypto.randomUUID(), fromId: me.id, toId: other.id, text, time: Date.now() };
@@ -1209,6 +1314,126 @@ async function handle(req, res) {
       dSave();
       return sendJson(res, 201, { ok: true, message: { id: msg.id, fromMe: true, text, time: msg.time } });
     }
+    if (route === 'GET /api/dating/premium') {
+      return sendJson(res, 200, { ok: true, premium: dPremium(me),
+        premiumUntil: me.premiumUntil || null, priceUsd: 5,
+        paypalConfigured: dPaypal().configured });
+    }
+    if (route === 'POST /api/dating/paypal/create-subscription') {
+      const pp = dPaypal();
+      if (!pp.configured) return fail(res, 503, 'payment-not-active');
+      try {
+        const tok = await dPaypalToken(pp);
+        const origin = `https://${req.headers.host}`;
+        const r = await fetch(`${pp.base}/v1/billing/subscriptions`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plan_id: pp.plan, custom_id: me.id,
+            application_context: { brand_name: 'Amora Premium', user_action: 'SUBSCRIBE_NOW',
+              return_url: `${origin}/api/dating/paypal/return`,
+              cancel_url: `${origin}/api/dating/paypal/return` } }),
+          signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined,
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.id) return fail(res, 502, 'paypal-error');
+        const approve = (j.links || []).find((l) => l.rel === 'approve');
+        me.pendingPaypalSubscriptionId = j.id; dSave();
+        return sendJson(res, 200, { ok: true, subscriptionId: j.id,
+          approveUrl: approve ? approve.href : null });
+      } catch (err) {
+        console.error('[dating] paypal create failed:', err.message);
+        return fail(res, 502, 'paypal-error');
+      }
+    }
+    if (route === 'POST /api/dating/paypal/verify') {
+      const pp = dPaypal();
+      if (!pp.configured) return fail(res, 503, 'payment-not-active');
+      const body = await readBody(req);
+      const subId = dClean(body.subscriptionId || me.pendingPaypalSubscriptionId || '', 80);
+      if (!subId) return fail(res, 400, 'no-subscription');
+      try {
+        const tok = await dPaypalToken(pp);
+        const r = await fetch(`${pp.base}/v1/billing/subscriptions/${encodeURIComponent(subId)}`, {
+          headers: { Authorization: `Bearer ${tok}` },
+          signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined,
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) return fail(res, 502, 'paypal-error');
+        if (j.plan_id !== pp.plan || (j.custom_id && j.custom_id !== me.id)) {
+          return fail(res, 403, 'subscription-mismatch');
+        }
+        if (j.status !== 'ACTIVE') {
+          return sendJson(res, 200, { ok: true, premium: dPremium(me),
+            premiumUntil: me.premiumUntil || null, status: j.status || 'unknown' });
+        }
+        const next = j.billing_info && j.billing_info.next_billing_time
+          ? Date.parse(j.billing_info.next_billing_time) : NaN;
+        dGrantPremium(me, Number.isFinite(next) ? next : Date.now() + 30 * 24 * 3600 * 1000, subId);
+        return sendJson(res, 200, { ok: true, premium: true,
+          premiumUntil: me.premiumUntil, status: j.status });
+      } catch (err) {
+        console.error('[dating] paypal verify failed:', err.message);
+        return fail(res, 502, 'paypal-error');
+      }
+    }
+    if (route === 'POST /api/dating/calls') {
+      if (!dPremium(me)) return fail(res, 402, 'premium-required');
+      if (rateLimited(`dating-call:${me.id}`, 30, 60 * 60 * 1000)) return fail(res, 429, 'rate-limited');
+      const body = await readBody(req);
+      const other = D.users.find((u) => u.id === String(body.userId || ''));
+      if (!other || other.id === me.id) return fail(res, 404, 'user-not-found');
+      if (!dMatched(me.id, other.id)) return fail(res, 403, 'not-matched');
+      const offer = String(body.offer || '').replace(/[^\x09\x0a\x0d\x20-\x7e]/g, '').slice(0, 30000);
+      if (!offer) return fail(res, 400, 'no-offer');
+      dCleanCalls();
+      D.calls = D.calls.filter((c) => !(c.fromId === me.id && c.toId === other.id && c.status === 'ringing'));
+      const call = { id: crypto.randomUUID(), fromId: me.id, toId: other.id,
+        offer, answer: null, status: 'ringing', createdAt: Date.now(),
+        candidates: [] };
+      D.calls.push(call);
+      return sendJson(res, 201, { ok: true, callId: call.id, status: call.status });
+    }
+    if (route === 'GET /api/dating/calls') {
+      dCleanCalls();
+      const mine = D.calls
+        .filter((c) => c.fromId === me.id || c.toId === me.id)
+        .map((c) => ({ id: c.id, fromId: c.fromId, toId: c.toId,
+          incoming: c.toId === me.id, status: c.status,
+          offer: c.toId === me.id ? c.offer : undefined,
+          answer: c.fromId === me.id ? c.answer : undefined,
+          fromName: (D.users.find((u) => u.id === c.fromId) || {}).name || '',
+          createdAt: c.createdAt,
+          candidates: c.candidates.filter((x) => x.fromId !== me.id)
+            .map((x) => x.candidate) }));
+      return sendJson(res, 200, { ok: true, calls: mine });
+    }
+    if (route === 'POST /api/dating/calls/action') {
+      const body = await readBody(req);
+      dCleanCalls();
+      const call = D.calls.find((c) => c.id === String(body.callId || ''));
+      if (!call || (call.fromId !== me.id && call.toId !== me.id)) return fail(res, 404, 'call-not-found');
+      if (body.action === 'accept') {
+        if (call.toId !== me.id) return fail(res, 403, 'not-receiver');
+        const answer = String(body.answer || '').replace(/[^\x09\x0a\x0d\x20-\x7e]/g, '').slice(0, 30000);
+        if (!answer) return fail(res, 400, 'no-answer');
+        call.answer = answer; call.status = 'active';
+      } else if (body.action === 'reject' || body.action === 'end') {
+        call.status = 'ended';
+        D.calls = D.calls.filter((c) => c.id !== call.id);
+        return sendJson(res, 200, { ok: true, status: 'ended' });
+      } else return fail(res, 400, 'bad-action');
+      return sendJson(res, 200, { ok: true, status: call.status });
+    }
+    if (route === 'POST /api/dating/calls/candidate') {
+      const body = await readBody(req);
+      dCleanCalls();
+      const call = D.calls.find((c) => c.id === String(body.callId || ''));
+      if (!call || (call.fromId !== me.id && call.toId !== me.id)) return fail(res, 404, 'call-not-found');
+      const candidate = String(body.candidate || '').replace(/[^\x09\x0a\x0d\x20-\x7e]/g, '').slice(0, 2000);
+      if (!candidate) return fail(res, 400, 'no-candidate');
+      if (call.candidates.length < 100) call.candidates.push({ fromId: me.id, candidate });
+      return sendJson(res, 200, { ok: true });
+    }
     if (route === 'POST /api/dating/block') {
       const body = await readBody(req);
       const other = D.users.find((u) => u.id === String(body.userId || ''));
@@ -1216,6 +1441,8 @@ async function handle(req, res) {
       if (!D.blocks.some((x) => x.blockerId === me.id && x.blockedId === other.id)) {
         D.blocks.push({ blockerId: me.id, blockedId: other.id, time: Date.now() });
       }
+      D.calls = (D.calls || []).filter((c) =>
+        !((c.fromId === me.id && c.toId === other.id) || (c.fromId === other.id && c.toId === me.id)));
       dSave();
       return sendJson(res, 200, { ok: true });
     }
@@ -1248,6 +1475,7 @@ async function handle(req, res) {
       D.blocks = D.blocks.filter((x) => x.blockerId !== me.id && x.blockedId !== me.id);
       D.messages = D.messages.filter((m) => m.fromId !== me.id && m.toId !== me.id);
       D.sessions = D.sessions.filter((x) => x.userId !== me.id);
+      D.calls = (D.calls || []).filter((c) => c.fromId !== me.id && c.toId !== me.id);
       dSave();
       return sendJson(res, 200, { ok: true });
     }
