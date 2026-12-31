@@ -1041,12 +1041,24 @@ async function handle(req, res) {
       D.likes.some((x) => x.fromId === a && x.toId === b) &&
       D.likes.some((x) => x.fromId === b && x.toId === a) && !dBlocked(a, b);
     // Amora Premium (King, 2026-12-31): $5/month via PayPal. Discover/
-    // like/match free; SENDING chat and STARTING a voice call need premium
+    // like/match free; each user gets 10 free SENT chat messages total,
+    // then sending needs premium; STARTING a voice call needs premium
     // (receiver can read/answer free so matches are not dead). PayPal is
     // not available in Afghanistan; King plans Dubai (UAE eligible), so
     // checkout activates only when PAYPAL_CLIENT_ID/SECRET/PLAN_ID env are
     // set. Until then paywall says payment is not active; no fake unlock.
     const dPremium = (u) => Boolean(u && u.premiumUntil && u.premiumUntil > Date.now());
+    const D_FREE_MESSAGES = 10;
+    const dFreeUsed = (u) => {
+      if (!Number.isFinite(u.freeMessagesUsed)) {
+        // migrate existing users: count messages they already sent
+        u.freeMessagesUsed = Math.min(D_FREE_MESSAGES,
+          D.messages.filter((m) => m.fromId === u.id).length);
+      }
+      return u.freeMessagesUsed;
+    };
+    const dFreeRemaining = (u) => dPremium(u) ? null
+      : Math.max(0, D_FREE_MESSAGES - dFreeUsed(u));
     const dPaypal = () => {
       const id = String(process.env.PAYPAL_CLIENT_ID || '');
       const secret = String(process.env.PAYPAL_CLIENT_SECRET || '');
@@ -1082,7 +1094,8 @@ async function handle(req, res) {
       if (list.includes(u.email)) dGrantPremium(u, Date.now() + 30 * 24 * 3600 * 1000, null);
     };
     const dSelf = (u) => ({ ...dPublic(u), email: u.email,
-      premium: dPremium(u), premiumUntil: u.premiumUntil || null });
+      premium: dPremium(u), premiumUntil: u.premiumUntil || null,
+      freeMessagesTotal: D_FREE_MESSAGES, freeMessagesRemaining: dFreeRemaining(u) });
     const dCleanCalls = () => {
       const now = Date.now();
       D.calls = (D.calls || []).filter((c) =>
@@ -1297,7 +1310,8 @@ async function handle(req, res) {
         .filter((m) => (m.fromId === me.id && m.toId === other.id) || (m.fromId === other.id && m.toId === me.id))
         .slice(-200)
         .map((m) => ({ id: m.id, fromMe: m.fromId === me.id, text: m.text, time: m.time }));
-      return sendJson(res, 200, { ok: true, messages });
+      return sendJson(res, 200, { ok: true, messages, premium: dPremium(me),
+        freeMessagesTotal: D_FREE_MESSAGES, freeMessagesRemaining: dFreeRemaining(me) });
     }
     if (route === 'POST /api/dating/messages') {
       if (rateLimited(`dating-msg:${me.id}`, 120, 60 * 1000)) return fail(res, 429, 'rate-limited');
@@ -1305,18 +1319,25 @@ async function handle(req, res) {
       const other = D.users.find((u) => u.id === String(body.userId || ''));
       if (!other) return fail(res, 404, 'user-not-found');
       if (!dMatched(me.id, other.id)) return fail(res, 403, 'not-matched');
-      if (!dPremium(me)) return fail(res, 402, 'premium-required');
       const text = dClean(body.text, 2000);
       if (!text) return fail(res, 400, 'empty-message');
+      if (!dPremium(me) && dFreeUsed(me) >= D_FREE_MESSAGES) {
+        return sendJson(res, 402, { error: 'premium-required',
+          freeMessagesTotal: D_FREE_MESSAGES, freeMessagesRemaining: 0 });
+      }
       const msg = { id: crypto.randomUUID(), fromId: me.id, toId: other.id, text, time: Date.now() };
       D.messages.push(msg);
       if (D.messages.length > 20000) D.messages = D.messages.slice(-20000);
+      if (!dPremium(me)) me.freeMessagesUsed = dFreeUsed(me) + 1;
       dSave();
-      return sendJson(res, 201, { ok: true, message: { id: msg.id, fromMe: true, text, time: msg.time } });
+      return sendJson(res, 201, { ok: true, message: { id: msg.id, fromMe: true, text, time: msg.time },
+        premium: dPremium(me), freeMessagesTotal: D_FREE_MESSAGES,
+        freeMessagesRemaining: dFreeRemaining(me) });
     }
     if (route === 'GET /api/dating/premium') {
       return sendJson(res, 200, { ok: true, premium: dPremium(me),
         premiumUntil: me.premiumUntil || null, priceUsd: 5,
+        freeMessagesTotal: D_FREE_MESSAGES, freeMessagesRemaining: dFreeRemaining(me),
         paypalConfigured: dPaypal().configured });
     }
     if (route === 'POST /api/dating/paypal/create-subscription') {
